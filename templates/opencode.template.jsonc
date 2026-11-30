@@ -54,8 +54,7 @@
     }
   },
   "permissions": [
-    // 黑名单反转模式（2026-09-14 立法；2026-11-17 随六家权限基线 SSOT 收口，基线源: agents.config.json#permissions）：
-    // 默认放行（含 git 全家族零弹窗），仅 sudo 保留 ask 前置确认，rm -rf/rm -fr/git clean/git reset --hard 四项 deny 硬拦。
+    // 黑名单反转模式：默认放行（含 git 全家族零弹窗），仅 sudo 保留 ask 前置确认，rm -rf/rm -fr/git clean/git reset --hard 四项 deny 硬拦。
     // 最后匹配生效，宽规则在前、例外在后；action 更名 bash→shell，write 并入 edit，list 已不存在；
     // 复合命令（&&/||/;）由 scanner 拆分逐条校验，中缀通配两种实现下均能命中，堵住 "cd x && rm -rf y" 绕过。
     // deny 语义 = 直接拒绝不可批准；git push 按用户拍板属安全可回滚动作，不设任何门。
