@@ -627,10 +627,19 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
   const hasPool = Object.keys(keyPoolMap).length > 0;
   const wantRotate = argv.includes('--rotate') || argv.some((a) => a.startsWith('--rotate-'));
   if (hasPool && wantRotate) {
+    let currentKey = '';
+    const mainLocalSettings = path.join(worktrees[0].path, '.claude', 'settings.local.json');
+    if (fs.existsSync(mainLocalSettings)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(mainLocalSettings, 'utf-8'));
+        currentKey = parsed.env?.ANTHROPIC_AUTH_TOKEN || '';
+      } catch {}
+    }
     const rotated = rotateSlotSalt({
       host,
       wtPath: worktrees[0].path,
       accounts: keyPoolMap,
+      currentKey,
       currentSalt: rotationSalt,
     });
     rotationSalt = rotated.salt;
