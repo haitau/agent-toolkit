@@ -21,12 +21,14 @@ const SKILL_NAME = 'agent-env-init';
 
 const MANIFEST = [
   'SKILL.md',
+  'scripts/agents-core.js',
   'scripts/agents-config.js',
   'scripts/agents-registry.js',
   'scripts/agents-sync.js',
   'scripts/worktree-init.js',
   'scripts/worktree-sync.js',
   'scripts/model-switch.js',
+  'scripts/mcp-manage.js',
   'scripts/skills-update.js',
   'scripts/agents-gitignore.js',
   'scripts/package.json',

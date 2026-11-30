@@ -13,6 +13,7 @@
     }
   },
   "defaultSubscription": "private",
+  "agentDefaults": {},
   "worktree": {
     "dirPrefix": {},
     "residentSlots": [],

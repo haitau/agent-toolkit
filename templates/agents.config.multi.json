@@ -13,6 +13,7 @@
     }
   },
   "defaultSubscription": "team",
+  "agentDefaults": {},
   "keyPool": null,
   "worktree": {
     "dirPrefix": {},

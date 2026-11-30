@@ -65,12 +65,14 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 ## 四、步骤 1：安装/升级脚本
 
 将本 skill 目录下 `scripts/` 全部文件复制到项目 `scripts/agent/`：
-- `agents-config.js`：配置解析与规范校验；
-- `agents-registry.js`：全系 Agent 协议转换与异构抹平引擎；
-- `agents-sync.js`：项目级配置渲染、自定义 MCP 聚合与同构广播；
-- `worktree-init.js`：多槽位 Worktree 初始化与环境装配；
+- `agents-core.js`：共享原语（主仓定位、Worktree 枚举、状态增量 Store、原子写、HRW 账号分流与轮换）；
+- `agents-config.js`：配置解析与中性默认值装载；
+- `agents-registry.js`：项目级 Agent 适配器与全系 MCP 协议转换；
+- `agents-sync.js`：项目级配置渲染、自定义 MCP 聚合与同构广播（仅改写 gitignored 运行时文件，不碰 tracked 文件）；
+- `worktree-init.js`：多槽位 Worktree 初始化与环境装配（按 lockfile 自动识别 pnpm/yarn/bun/npm）；
 - `worktree-sync.js`：并发工作区合并、基线反推与冲突无损叠加；
-- `model-switch.js`：Claude Code 端点与模型快速切换；
+- `model-switch.js`：Claude Code 端点与模型快照切换（支持 `--all` 广播与 `--rotate` 持久化轮换）；
+- `mcp-manage.js`：项目级 MCP 档位切换与单 server 启停管理（`status` / `switch` / `enable` / `disable`）；
 - `skills-update.js`：外部来源技能上游跟踪（可选能力，见步骤 8；未建注册表时仅打印启用引导，不报错）；
 - `agents-gitignore.js`：`.gitignore` 运行时防线三档渲染器（public/team/private，见步骤 5；幂等管理标记块）；
 - `package.json`：仅声明 `{ "type": "module" }`——消 Node 22+ 对 ESM 引擎的格式探测告警（局部作用域，不影响宿主全仓模块格式）。
@@ -82,6 +84,7 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 从 `templates/agents.config.<档位>.json` 复制到项目根目录，按项目实际调整：
 - `mcp.profiles`：项目级托管 MCP 服务定义（支持 http/stdio 两型与 `${var}` 插值）；
 - `mcp.keys`：将变量名映射到订阅快照名；
+- `agentDefaults`（可选）：声明项目级 Agent 默认模型（如 `pi: { provider, model }`），由 `agents:sync` 按托管键声明式写入，未声明键保留用户值；
 - `updates`：`sourceUrl` 指向 toolkit 来源、`toolkitVersion` 记录当前版本；
 - `worktree`：槽位前缀映射与多工位冲突隔离配置；
 - `skills`（可选）：`registryPath` 指定外部技能上游注册表位置（默认 `scripts/skills-sources.json`）、`docsLedgerPath` 指定人读账本（留空即关闭账本回写，公开/团队档建议留空）。
@@ -140,7 +143,7 @@ node scripts/agent/agents-gitignore.js <public|team|private>
 
 ## 九、步骤 6：package.json 命令矩阵与模板落地
 
-在 Node 项目 `package.json` 的 `scripts` 段注册 4 条标准治理命令：
+在 Node 项目 `package.json` 的 `scripts` 段注册标准治理命令：
 ```json
 {
   "scripts": {
@@ -148,6 +151,10 @@ node scripts/agent/agents-gitignore.js <public|team|private>
     "worktree:init": "node scripts/agent/worktree-init.js",
     "worktree:sync": "node scripts/agent/worktree-sync.js",
     "model:switch": "node scripts/agent/model-switch.js",
+    "mcp:status": "node scripts/agent/mcp-manage.js status",
+    "mcp:switch": "node scripts/agent/mcp-manage.js switch",
+    "mcp:enable": "node scripts/agent/mcp-manage.js enable",
+    "mcp:disable": "node scripts/agent/mcp-manage.js disable",
     "skills:check": "node scripts/agent/skills-update.js --check",
     "skills:update": "node scripts/agent/skills-update.js --update"
   }

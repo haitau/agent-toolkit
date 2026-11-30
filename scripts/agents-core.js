@@ -1,0 +1,275 @@
+#!/usr/bin/env node
+//
+// agents-core.js — 多 Agent 工具链共享基础原语（零依赖，随 agent-toolkit 分发）
+//
+// 职责：统一主仓定位、Worktree 枚举、机器状态文件增量读写、原子落盘、
+//       订阅快照双层合并、一致性哈希账号分流（HRW）与可选本地扩展钩子装载。
+//
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const IS_WIN = process.platform === 'win32';
+export const STATE_FILE = '.machine-state.json';
+export const LEGACY_STATE_FILE = '.mcp-state.json';
+
+function runGit(args, cwd = process.cwd()) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+export function realOrResolve(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * 枚举全部有效 Git Worktree（跳过 bare 与 prunable 僵尸项）。
+ * git worktree list --porcelain 首条永远是主工作区。
+ */
+export function listWorktrees(defaultRoot = process.cwd()) {
+  const raw = runGit(['worktree', 'list', '--porcelain'], defaultRoot);
+  if (!raw) {
+    return [{ path: path.resolve(defaultRoot), branch: '', detached: false }];
+  }
+  const out = [];
+  let cur = null;
+  const flush = () => {
+    if (cur && cur.path && !cur.bare && !cur.prunable) {
+      out.push({ path: cur.path, branch: cur.branch || '', detached: Boolean(cur.detached) });
+    }
+    cur = null;
+  };
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      flush();
+      cur = { path: line.slice('worktree '.length).trim(), branch: '', detached: false, bare: false, prunable: false };
+    } else if (!cur) {
+      continue;
+    } else if (line.startsWith('branch ')) {
+      cur.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '').trim();
+    } else if (line === 'detached') {
+      cur.detached = true;
+    } else if (line === 'bare') {
+      cur.bare = true;
+    } else if (line.startsWith('prunable')) {
+      cur.prunable = true;
+    }
+  }
+  flush();
+  return out.length > 0 ? out : [{ path: path.resolve(defaultRoot), branch: '', detached: false }];
+}
+
+/**
+ * 定位 Git 主仓库根目录（即使在任意子 worktree 中调用也准确返回主仓，不依赖分支名是否为 master）。
+ */
+export function findMainRepo(cwd = process.cwd()) {
+  const worktrees = listWorktrees(cwd);
+  if (worktrees.length > 0 && runGit(['rev-parse', '--git-dir'], cwd)) {
+    return worktrees[0].path;
+  }
+  const top = runGit(['rev-parse', '--show-toplevel'], cwd);
+  return top || path.resolve(cwd);
+}
+
+/** 相对家目录的规范路径（用 / 分隔），用于跨路径稳定哈希种子。 */
+export function relFromHome(targetPath) {
+  const realTarget = realOrResolve(targetPath);
+  const realHome = realOrResolve(os.homedir());
+  const rel = path.relative(realHome, realTarget);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel.split(path.sep).join('/');
+  }
+  return realTarget.split(path.sep).join('/');
+}
+
+/** 槽位账号绑定 seed：rotation salt 参与哈希，保证切换与同步结果一致且可持久化。 */
+export function slotSeed(host, wtPath, salt = '') {
+  return `${host}:wt:${relFromHome(wtPath)}:${salt}`;
+}
+
+/**
+ * Rendezvous Hashing（HRW）：对动态规模 N 的账号池为固定 seed 稳定选出得分最高的账号。
+ * 池不变时 100% 幂等，池增删账号仅迁移 ~1/N 槽位。
+ */
+export function pickRendezvousAccount(seed, accounts) {
+  let bestName = '';
+  let bestKey = '';
+  let bestScore = '';
+  for (const [name, key] of Object.entries(accounts || {})) {
+    if (!name || !key) continue;
+    const score = crypto.createHash('sha256').update(`${seed}\0${name}`).digest('hex');
+    if (!bestName || score > bestScore || (score === bestScore && name < bestName)) {
+      bestName = name;
+      bestKey = key;
+      bestScore = score;
+    }
+  }
+  return { accountName: bestName, key: bestKey };
+}
+
+/**
+ * 显式轮换账号池 salt：当池规模 >= 2 且传入 currentKey 时，保证选出不同于 currentKey 的账号。
+ */
+export function rotateSlotSalt({ host, wtPath, accounts, currentKey = '', currentSalt = '' }) {
+  const entries = Object.entries(accounts || {}).filter(([k, v]) => k && v);
+  if (entries.length === 0) return { salt: currentSalt || '', accountName: '', key: '' };
+  const base = Date.now();
+  let last = { salt: String(base), accountName: '', key: '' };
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const candidateSalt = attempt === 0 ? String(base) : `${base}-${attempt}`;
+    if (candidateSalt === currentSalt) continue;
+    const picked = pickRendezvousAccount(slotSeed(host, wtPath, candidateSalt), accounts);
+    last = { salt: candidateSalt, accountName: picked.accountName, key: picked.key };
+    if (entries.length < 2 || !currentKey || picked.key !== currentKey) {
+      return last;
+    }
+  }
+  return last;
+}
+
+/** 同目录临时文件 + rename 原子落盘，避免中途异常留下半截损坏配置。 */
+export function writeFileAtomic(filePath, content, mode = null) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    if (mode !== null && !IS_WIN) {
+      try { fs.chmodSync(tmpPath, mode); } catch {}
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
+
+/** 仅内容实际变化时原子落盘，避免无谓的 mtime 抖动。 */
+export function writeIfChangedAtomic(filePath, content, mode = null) {
+  try {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf-8') === content) {
+      return false;
+    }
+  } catch {}
+  writeFileAtomic(filePath, content, mode);
+  return true;
+}
+
+/** 读取主仓机器状态原始 JSON（兼容旧 .mcp-state.json）。 */
+export function readMachineStateRaw(rootDir) {
+  for (const f of [STATE_FILE, LEGACY_STATE_FILE]) {
+    const p = path.join(rootDir, f);
+    if (!fs.existsSync(p)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** 读取主仓机器状态：合并默认值同时完整保留全部未知字段（如遥测/扩展字段）。 */
+export function readMachineState(rootDir, defaults = {}) {
+  const raw = readMachineStateRaw(rootDir);
+  return raw ? { ...defaults, ...raw } : { ...defaults };
+}
+
+/**
+ * 增量更新主仓机器状态文件（原子写入 .machine-state.json，并清理旧 .mcp-state.json 残留）。
+ * 基于最新落盘内容合并 patch，绝不擦除其它域写入的字段。
+ */
+export function patchMachineState(rootDir, patch) {
+  const current = readMachineStateRaw(rootDir) || {};
+  const next = { ...current, ...patch };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === undefined) delete next[k];
+  }
+  writeFileAtomic(path.join(rootDir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+  const legacy = path.join(rootDir, LEGACY_STATE_FILE);
+  if (fs.existsSync(legacy)) {
+    try { fs.rmSync(legacy, { force: true }); } catch {}
+  }
+  return next;
+}
+
+/** 列出指定工作区 .claude/ 下全部有效订阅快照名（排除 local / secrets / example / sample）。 */
+export function listSnapshotNames(dir) {
+  const claudeDir = path.join(dir, '.claude');
+  if (!fs.existsSync(claudeDir)) return [];
+  return fs
+    .readdirSync(claudeDir)
+    .filter(
+      (f) =>
+        /^settings\..+\.json$/.test(f) &&
+        !f.includes('example') &&
+        !f.includes('sample') &&
+        !f.endsWith('.secrets.json') &&
+        f !== 'settings.local.json',
+    )
+    .map((f) => f.slice('settings.'.length, -'.json'.length))
+    .sort();
+}
+
+/** 读取订阅快照并自动合并同目录个人密钥层（settings.<name>.secrets.json，无文件时为 no-op）。 */
+export function loadSnapshotWithSecrets(dir, name) {
+  const snapPath = path.join(dir, '.claude', `settings.${name}.json`);
+  if (!fs.existsSync(snapPath)) return null;
+  const base = JSON.parse(fs.readFileSync(snapPath, 'utf-8'));
+  const secretsPath = path.join(dir, '.claude', `settings.${name}.secrets.json`);
+  if (fs.existsSync(secretsPath)) {
+    try {
+      const secretsEnv = JSON.parse(fs.readFileSync(secretsPath, 'utf-8'))?.env;
+      if (secretsEnv && typeof secretsEnv === 'object') {
+        base.env = { ...(base.env || {}), ...secretsEnv };
+      }
+    } catch {}
+  }
+  return base;
+}
+
+/** 按托管键清单写入非 undefined 值，未列入或值为 undefined 的用户键原样保留。 */
+export function applyManagedKeys(existing, managed, keys) {
+  const out = { ...(existing || {}) };
+  for (const k of keys) {
+    if (managed && managed[k] !== undefined) out[k] = managed[k];
+  }
+  return out;
+}
+
+/**
+ * 装载可选本地私有扩展钩子（不随公开 toolkit 分发）：
+ * 若同目录存在 agents-private.js 则动态导入，否则返回空对象。
+ */
+export async function loadOptionalPrivateHooks(scriptsDir) {
+  const extPath = path.join(scriptsDir, 'agents-private.js');
+  if (!fs.existsSync(extPath)) return {};
+  return import(pathToFileURL(extPath).href);
+}
+
+/** realpath 归一的直接执行判定（兼容 symlink 与 Windows junction）。 */
+export function isDirectRun(metaUrl) {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(metaUrl))
+    );
+  } catch {
+    return false;
+  }
+}

@@ -2,41 +2,41 @@
 //
 // worktree-init.js（pnpm worktree:init）
 //
-// 用途：为当前项目创建一个 git worktree 功能开发区，用于多 Agent 并行开发。
-//       自动完成：创建 worktree+分支、pnpm install + uv sync、Agent 配置与 rules/skills 链接补齐、
-//       打印槽位红线铁律。
+// 用途：为当前项目创建一个 git worktree 功能开发区，用于多 Agent 并行开发
+//       （裸 Git 用户脚手架；若使用 herdr 等工具托管 worktree，可直接由其创建，
+//       agents:sync / worktree:sync 动态发现全部 worktree，天然兼容）。
 //
 // 用法：
-//   pnpm worktree:init <worktree-name> [--base <branch>]
+//   node scripts/agent/worktree-init.js <worktree-name> [--base <branch>]
 //
 // 约定：
-//   - worktree 创建在主仓同级目录：../<主仓名>-<worktree-name>（前缀映射见 agents.config.json worktree.dirPrefix）
+//   - worktree 创建在主仓同级目录：../<dirPrefix>-<worktree-name>（前缀映射见 agents.config.json#worktree.dirPrefix）
 //   - 分支名：feature/<worktree-name>（kebab-case）
-//   - 默认基于 master 分支切出
+//   - 默认基于 agents.config.json#worktree.mainBranch 或 origin/HEAD 切出
 //
-// 退出码：
-//   0 - 成功
-//   1 - 失败（路径已存在 / git worktree add 失败 / 依赖缺失）
-//   2 - 参数错误
-//
-// 历史：自公司项目内部版演进而来，差异（文档仓无服务端运行时）：
-//   - 裁剪 .env.local/.env.test 槽位专属库生成与 dev 端口分配（本仓无 DB / dev server）
-//   - 裁剪项目未启用的索引类工具重建
-//   - 依赖装配增加 uv sync（本仓 pnpm + uv 双工具链）
+// 退出码：0 成功 / 1 失败 / 2 参数错误
 //
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { loadAgentsConfig } from './agents-config.js';
+import { findMainRepo, isDirectRun } from './agents-core.js';
 
+const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RED = '\x1b[31m';
 const GREEN = '\x1b[32m';
 const YELLOW = '\x1b[33m';
 const CYAN = '\x1b[36m';
 const RESET = '\x1b[0m';
 
-function run(cmd) {
-  return execSync(cmd, { encoding: 'utf-8' }).trim();
+function run(cmd, cwd = process.cwd()) {
+  return execSync(cmd, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+}
+
+function hasBin(bin) {
+  const r = spawnSync(bin, ['--version'], { stdio: 'ignore', shell: process.platform === 'win32' });
+  return r.status === 0;
 }
 
 function printUsage() {
@@ -44,11 +44,16 @@ function printUsage() {
 
 参数:
   <worktree-name>   worktree 名称（kebab-case），分支自动派生为 feature/<name>
-  --base <branch>   基线分支，默认 master
+  --base <branch>   基线分支，默认取 worktree.mainBranch / origin/HEAD
 
 示例:
-  pnpm worktree:init feat-pdf
-  pnpm worktree:init feat-pdf --base master`);
+  pnpm worktree:init feat-auth
+  pnpm worktree:init feat-auth --base main`);
+}
+
+function fail(msg, code = 1) {
+  console.error(`${RED}✗ ${msg}${RESET}`);
+  process.exit(code);
 }
 
 function parseArgs(argv) {
@@ -72,16 +77,47 @@ function parseArgs(argv) {
   return opts;
 }
 
-function fail(msg, code = 1) {
-  console.error(`${RED}✗ ${msg}${RESET}`);
-  process.exit(code);
+/** 按 lockfile 与 packageManager 字段自动识别 Node 包管理器（不强绑单一工具）。 */
+export function detectNodePackageManager(projectDir) {
+  if (fs.existsSync(path.join(projectDir, 'pnpm-lock.yaml'))) return { bin: 'pnpm', args: ['install', '--silent'] };
+  if (fs.existsSync(path.join(projectDir, 'yarn.lock'))) return { bin: 'yarn', args: ['install', '--silent'] };
+  if (fs.existsSync(path.join(projectDir, 'bun.lock')) || fs.existsSync(path.join(projectDir, 'bun.lockb'))) {
+    return { bin: 'bun', args: ['install'] };
+  }
+  if (fs.existsSync(path.join(projectDir, 'package-lock.json'))) return { bin: 'npm', args: ['install', '--silent'] };
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(projectDir, 'package.json'), 'utf-8'));
+    const pm = String(pkg.packageManager || '');
+    if (pm.startsWith('pnpm@')) return { bin: 'pnpm', args: ['install', '--silent'] };
+    if (pm.startsWith('yarn@')) return { bin: 'yarn', args: ['install', '--silent'] };
+    if (pm.startsWith('bun@')) return { bin: 'bun', args: ['install'] };
+  } catch {}
+  return { bin: 'npm', args: ['install', '--silent'] };
+}
+
+function resolveBaseBranch(mainRepo, explicitBase, configuredMain) {
+  if (explicitBase) return explicitBase;
+  if (configuredMain) {
+    try {
+      run(`git rev-parse --verify "${configuredMain}"`, mainRepo);
+      return configuredMain;
+    } catch {}
+  }
+  try {
+    return run('git symbolic-ref refs/remotes/origin/HEAD', mainRepo).replace(/^refs\/remotes\/origin\//, '');
+  } catch {}
+  try {
+    const cur = run('git branch --show-current', mainRepo);
+    if (cur) return cur;
+  } catch {}
+  return 'master';
 }
 
 async function main() {
-  // 主仓定位
   let mainRepo;
   try {
-    mainRepo = run('git rev-parse --show-toplevel');
+    run('git rev-parse --git-dir');
+    mainRepo = findMainRepo(process.cwd());
   } catch {
     fail('不在 git 仓库内');
   }
@@ -106,84 +142,78 @@ async function main() {
     fail(`worktree 路径已存在: ${worktreePath}`);
   }
 
-  // 基线分支：默认 master（优先 origin/HEAD）
-  let baseBranch = base;
-  if (!baseBranch) {
-    try {
-      baseBranch = run('git symbolic-ref refs/remotes/origin/HEAD').replace(/^refs\/remotes\/origin\//, '');
-    } catch {
-      baseBranch = 'master';
-    }
-  }
+  const baseBranch = resolveBaseBranch(mainRepo, base, wtCfg.mainBranch);
 
   console.log(`${CYAN}➜ 创建 worktree${RESET}`);
+  console.log(`  主仓: ${mainRepo}`);
   console.log(`  路径: ${worktreePath}`);
   console.log(`  分支: ${branch} (基于 ${baseBranch})`);
   console.log('');
 
   try {
-    execSync(`git worktree add "${worktreePath}" -b "${branch}" "${baseBranch}"`, { stdio: 'inherit' });
+    execSync(`git worktree add "${worktreePath}" -b "${branch}" "${baseBranch}"`, { cwd: mainRepo, stdio: 'inherit' });
   } catch {
     fail('git worktree add 失败');
   }
 
-  // 依赖装配：仅 Node 项目（有 package.json）跑 pnpm install；非 Node 项目跳过（文档仓/纯脚本项目零依赖）
-  if (fs.existsSync(path.join(worktreePath, 'package.json'))) {
-    console.log(`${CYAN}➜ pnpm install${RESET}`);
+  // Node 依赖装配：有 package.json 且存在 lockfile/dependencies 时按项目实际包管理器安装
+  const pkgPath = path.join(worktreePath, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    let hasDeps = true;
     try {
-      run('pnpm --version');
-    } catch {
-      fail('pnpm 未安装，请先 corepack enable（或 npm i -g pnpm）');
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      hasDeps = Boolean(
+        (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) ||
+          (pkg.devDependencies && Object.keys(pkg.devDependencies).length > 0),
+      );
+    } catch {}
+    if (!hasDeps) {
+      console.log(`${CYAN}➜ package.json 无声明依赖，跳过依赖安装${RESET}`);
+    } else {
+      const pm = detectNodePackageManager(worktreePath);
+      console.log(`${CYAN}➜ ${pm.bin} ${pm.args.join(' ')}${RESET}`);
+      if (!hasBin(pm.bin)) {
+        fail(`检测到项目使用 ${pm.bin}，但本机未安装，请先安装后重试`);
+      }
+      const r = spawnSync(pm.bin, pm.args, { cwd: worktreePath, stdio: 'inherit', shell: process.platform === 'win32' });
+      if (r.status !== 0) fail(`${pm.bin} install 失败`);
     }
-    execSync('pnpm install --silent', { cwd: worktreePath, stdio: 'inherit' });
   } else {
-    console.log(`${CYAN}➜ 非 Node 项目（无 package.json），跳过 pnpm install${RESET}`);
+    console.log(`${CYAN}➜ 非 Node 项目（无 package.json），跳过依赖安装${RESET}`);
   }
 
-  // uv sync（Python 工具链，尽力而为：仅项目自带 pyproject.toml 时执行，防向上爬到外层仓误同步）
+  // Python 工具链（uv sync，仅项目自带 pyproject.toml 时尽力而为）
   if (fs.existsSync(path.join(worktreePath, 'pyproject.toml'))) {
     console.log(`${CYAN}➜ uv sync${RESET}`);
-    const uv = spawnSync('uv sync', { cwd: worktreePath, encoding: 'utf-8', shell: true });
+    const uv = spawnSync('uv', ['sync'], { cwd: worktreePath, encoding: 'utf-8', shell: process.platform === 'win32' });
     if (uv.status === 0) {
       console.log('  ✓ Python 依赖已安装');
     } else {
       console.log(`${YELLOW}  ⚠ uv sync 失败或未安装，可稍后手动 uv sync${RESET}`);
     }
-  } else {
-    console.log(`${CYAN}➜ 非 Python 项目（无 pyproject.toml），跳过 uv sync${RESET}`);
   }
 
-  // 同步 Agent 配置与链接（rules/skills 补链；兼容本仓 scripts/ 与 toolkit 项目 scripts/agent/ 两种布局）
+  // 同步 Agent 配置与链接（直接调用同目录 agents-sync.js）
   console.log(`${CYAN}➜ 同步 Agent 链接与配置（agents:sync）${RESET}`);
-  const syncScript = [
-    path.join(mainRepo, 'scripts', 'agent', 'agents-sync.js'),
-    path.join(mainRepo, 'scripts', 'agents-sync.js'),
-    path.join(mainRepo, 'scripts', 'agent', 'project-sync.js'),
-    path.join(mainRepo, 'scripts', 'project-sync.js'),
-  ].find((p) => fs.existsSync(p));
-  if (syncScript) {
-    const result = spawnSync(process.execPath, [syncScript], { encoding: 'utf-8' });
+  const syncScript = path.join(SCRIPTS_DIR, 'agents-sync.js');
+  if (fs.existsSync(syncScript)) {
+    const result = spawnSync(process.execPath, [syncScript], { cwd: mainRepo, encoding: 'utf-8' });
     if (result.status === 0) {
       console.log('  ✓ Agent 链接与配置已同步');
     } else {
-      console.log(`${YELLOW}  ⚠ agents-sync.js 执行警告: ${(result.stderr || '').trim()}${RESET}`);
+      console.log(`${YELLOW}  ⚠ agents-sync.js 执行警告: ${(result.stderr || result.stdout || '').trim()}${RESET}`);
     }
   }
 
   // 项目级可选后置初始化（主仓 package.json "worktreeInit": ["<cmd>", ...]）
-  // 声明了才执行：MCP / 工具链每项目不同（因项目而异），启用与否由项目声明决定，
-  // 脚本不硬编码任何工具名——杜绝"本机全局装了就给不需要的项目建索引"的反向漏洞；
-  // 未声明 → 整段跳过；执行失败（含本机未安装）仅警告不阻断。
   console.log(`${CYAN}➜ 项目级可选初始化（worktreeInit）${RESET}`);
   let postInit = [];
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(mainRepo, 'package.json'), 'utf-8'));
     postInit = Array.isArray(pkg.worktreeInit) ? pkg.worktreeInit : [];
-  } catch {
-    // package.json 缺失/损坏按未声明处理
-  }
+  } catch {}
   if (postInit.length === 0) {
-    console.log('  ℹ 未声明 worktreeInit，跳过（本项目无可选初始化命令）');
+    console.log('  ℹ 未声明 worktreeInit，跳过');
   } else {
     for (const cmd of postInit) {
       const r = spawnSync(cmd, { cwd: worktreePath, encoding: 'utf-8', shell: true });
@@ -192,16 +222,13 @@ async function main() {
     }
   }
 
-  // -----------------------------------------------------------------------------
-  // 完成 + 操作指引
-  // -----------------------------------------------------------------------------
   console.log('');
   console.log(`${GREEN}✓ worktree 初始化就绪！${RESET}`);
   console.log('');
-  console.log(`${YELLOW}══════════════════ 槽位红线（与 AGENTS.md 一致） ══════════════════${RESET}`);
+  console.log(`${YELLOW}══════════════════ 槽位红线 ══════════════════${RESET}`);
   console.log(`  ${RED}✗ 子槽位物理禁 push${RESET}：提交保留在本地分支，统一由主仓 pnpm worktree:sync 合并（Push Gate 需显式授权）`);
   console.log(`  ${RED}✗ 外科手术式提交${RESET}：只 git add 本任务文件，严禁 git add . / commit -a`);
-  console.log(`  ${GREEN}✓ 临时槽位用完立即回收${RESET}：git worktree remove + git branch -D，回收前禁跑 pnpm worktree:sync`);
+  console.log(`  ${GREEN}✓ 临时槽位用完立即回收${RESET}：git worktree remove + git branch -D`);
   const residentSlots = wtCfg.residentSlots || [];
   if (residentSlots.length > 0) {
     console.log(`  ${GREEN}✓ 常驻槽位${RESET}（${residentSlots.join(' / ')}）物理禁删除 Worktree 或分支`);
@@ -209,7 +236,9 @@ async function main() {
   console.log('');
 }
 
-main().catch((err) => {
-  console.error(`${RED}✗ ${err.message}${RESET}`);
-  process.exit(1);
-});
+if (isDirectRun(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`${RED}✗ ${err.message}${RESET}`);
+    process.exit(1);
+  });
+}

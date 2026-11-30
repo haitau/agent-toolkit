@@ -24,8 +24,8 @@ const SNAPSHOT_PATH = path.join(ROOT, '.agent-toolkit.defaults-snapshot.json');
 const SNAPSHOT_GITIGNORE_LINE = '.agent-toolkit.defaults-snapshot.json';
 
 const ENGINE_FILES = [
-  'agents-config.js', 'agents-registry.js', 'agents-sync.js',
-  'worktree-init.js', 'worktree-sync.js', 'model-switch.js',
+  'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-sync.js',
+  'worktree-init.js', 'worktree-sync.js', 'model-switch.js', 'mcp-manage.js',
   'skills-update.js', 'agents-gitignore.js', 'toolkit-update.js', 'package.json',
 ];
 const POST_MERGE_HOOK = [
@@ -520,7 +520,7 @@ async function main() {
   const engineDir = path.join(ROOT, 'scripts', 'agent');
   // 缺失文件自愈：版本号相同也必须补齐——覆盖「上游引擎清单扩容」与「本地误删」两种情形。
   // 关键：本文件内联的 ENGINE_FILES 是「本进程编译期」清单，旧版引擎不认识上游新增脚本，
-  // 若不看缺失就直接改版本号，新文件将永远到不了已装项目（实测 shawnblog 从 .7 升 .10 时踩中）。
+  // 若不看缺失就直接改版本号，新文件将永远到不了已装项目（历史存量下游升级实测踩中）。
   const missing = ENGINE_FILES.filter((f) => !fs.existsSync(path.join(engineDir, f)));
   if (compareVersions(local, remoteVersion) >= 0 && missing.length === 0) {
     log(`已是最新（${local || '未标记'} ≥ ${remoteVersion}）`);
