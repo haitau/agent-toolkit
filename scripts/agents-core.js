@@ -15,6 +15,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const IS_WIN = process.platform === 'win32';
 export const STATE_FILE = '.machine-state.json';
 export const LEGACY_STATE_FILE = '.mcp-state.json';
+export const GLOBAL_POOL_META_FILE = '.global-pool.json';
+
+/** 返回用户全局订阅快照目录（支持 AGENTS_SNAPSHOTS_DIR 测试覆盖）。 */
+export function getGlobalSnapshotsDir() {
+  return process.env.AGENTS_SNAPSHOTS_DIR || path.join(os.homedir(), '.claude', 'snapshots');
+}
+
+/** 是否已启用用户全局模型池模式（全局快照目录含 .global-pool.json）。 */
+export function isGlobalModelPoolActive() {
+  return fs.existsSync(path.join(getGlobalSnapshotsDir(), GLOBAL_POOL_META_FILE));
+}
+
+/** 读取全局快照池元数据（providers / modelLimits / defaultSubscription 等）。 */
+export function readGlobalPoolMeta() {
+  const metaPath = path.join(getGlobalSnapshotsDir(), GLOBAL_POOL_META_FILE);
+  if (!fs.existsSync(metaPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function runGit(args, cwd = process.cwd()) {
   try {
@@ -208,12 +231,11 @@ export function patchMachineState(rootDir, patch) {
   return next;
 }
 
-/** 列出指定工作区 .claude/ 下全部有效订阅快照名（排除 local / secrets / example / sample）。 */
-export function listSnapshotNames(dir) {
-  const claudeDir = path.join(dir, '.claude');
-  if (!fs.existsSync(claudeDir)) return [];
+/** 列出指定快照目录（如 .claude 或 ~/.claude/snapshots）内全部有效订阅快照名。 */
+export function listSnapshotNamesInDir(dir) {
+  if (!dir || !fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(claudeDir)
+    .readdirSync(dir)
     .filter(
       (f) =>
         /^settings\..+\.json$/.test(f) &&
@@ -226,12 +248,26 @@ export function listSnapshotNames(dir) {
     .sort();
 }
 
-/** 读取订阅快照并自动合并同目录个人密钥层（settings.<name>.secrets.json，无文件时为 no-op）。 */
-export function loadSnapshotWithSecrets(dir, name) {
-  const snapPath = path.join(dir, '.claude', `settings.${name}.json`);
+/** 列出指定工作区 .claude/ 下全部有效订阅快照名（排除 local / secrets / example / sample）。 */
+export function listSnapshotNames(dir) {
+  return listSnapshotNamesInDir(path.join(dir, '.claude'));
+}
+
+/** 汇总工作区、主仓与全局快照池全部可用订阅名（去重排序）。 */
+export function listAvailableSnapshots(wtDir, rootDir) {
+  const names = new Set([...listSnapshotNames(wtDir), ...listSnapshotNames(rootDir)]);
+  if (isGlobalModelPoolActive()) {
+    for (const name of listSnapshotNamesInDir(getGlobalSnapshotsDir())) names.add(name);
+  }
+  return Array.from(names).sort();
+}
+
+/** 从指定快照目录读取订阅快照并合并同目录 .secrets.json（无文件返回 null）。 */
+export function loadSnapshotFromDir(snapDir, name) {
+  const snapPath = path.join(snapDir, `settings.${name}.json`);
   if (!fs.existsSync(snapPath)) return null;
   const base = JSON.parse(fs.readFileSync(snapPath, 'utf-8'));
-  const secretsPath = path.join(dir, '.claude', `settings.${name}.secrets.json`);
+  const secretsPath = path.join(snapDir, `settings.${name}.secrets.json`);
   if (fs.existsSync(secretsPath)) {
     try {
       const secretsEnv = JSON.parse(fs.readFileSync(secretsPath, 'utf-8'))?.env;
@@ -241,6 +277,25 @@ export function loadSnapshotWithSecrets(dir, name) {
     } catch {}
   }
   return base;
+}
+
+/** 读取订阅快照并自动合并同目录个人密钥层（settings.<name>.secrets.json，无文件时为 no-op）。 */
+export function loadSnapshotWithSecrets(dir, name) {
+  return loadSnapshotFromDir(path.join(dir, '.claude'), name);
+}
+
+/** 解析订阅快照：工作区 → 主仓 → 全局快照池（本地仅缺 token 时自动继承全局 token）。 */
+export function resolveSnapshot(wtDir, rootDir, name) {
+  const local = loadSnapshotWithSecrets(wtDir, name) || (rootDir !== wtDir ? loadSnapshotWithSecrets(rootDir, name) : null);
+  const globalSnap = isGlobalModelPoolActive() ? loadSnapshotFromDir(getGlobalSnapshotsDir(), name) : null;
+  if (!local) return globalSnap;
+  if (globalSnap?.env?.ANTHROPIC_AUTH_TOKEN && !local.env?.ANTHROPIC_AUTH_TOKEN) {
+    return {
+      ...local,
+      env: { ...(local.env || {}), ANTHROPIC_AUTH_TOKEN: globalSnap.env.ANTHROPIC_AUTH_TOKEN },
+    };
+  }
+  return local;
 }
 
 /** 按托管键清单写入非 undefined 值，未列入或值为 undefined 的用户键原样保留。 */

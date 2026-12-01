@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadAgentsConfig } from './agents-config.js';
 import {
@@ -29,8 +30,13 @@ import {
   writeFileAtomic,
   writeIfChangedAtomic,
   patchMachineState,
+  getGlobalSnapshotsDir,
+  isGlobalModelPoolActive,
+  readGlobalPoolMeta,
   listSnapshotNames,
+  listSnapshotNamesInDir,
   loadSnapshotWithSecrets,
+  resolveSnapshot,
   applyManagedKeys,
   loadOptionalPrivateHooks,
   isDirectRun,
@@ -202,14 +208,32 @@ export const MANAGED_KEYS = {
   piProject: ['defaultProvider', 'defaultModel', 'defaultThinkingLevel'],
 };
 
-export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}) {
+export function stripJsoncComments(text) {
+  return text.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
+}
+
+function isGitTracked(repoDir, relPath) {
+  try {
+    execFileSync('git', ['ls-files', '--error-unmatch', relPath], { cwd: repoDir, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { includeGlobal = true } = {}) {
   const config = cfg || loadAgentsConfig(rootDir);
-  const providers = config.providers || {};
-  const limits = { ...MODEL_LIMITS, ...extraLimits, ...(config.modelLimits || {}) };
+  const useGlobal = includeGlobal && isGlobalModelPoolActive();
+  const poolMeta = useGlobal ? readGlobalPoolMeta() : {};
+  const providers = { ...(poolMeta.providers || {}), ...(config.providers || {}) };
+  const limits = { ...MODEL_LIMITS, ...(poolMeta.modelLimits || {}), ...extraLimits, ...(config.modelLimits || {}) };
+  const names = useGlobal
+    ? Array.from(new Set([...listSnapshotNames(rootDir), ...listSnapshotNamesInDir(getGlobalSnapshotsDir())])).sort()
+    : listSnapshotNames(rootDir);
   const subs = [];
   const unknownModels = new Set();
 
-  for (const name of listSnapshotNames(rootDir)) {
+  for (const name of names) {
     const providerName = name.replaceAll('.', '-');
     const access = providers[name] || {};
     if (!providers[name]) {
@@ -217,7 +241,7 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}) {
     }
     let snapshot;
     try {
-      snapshot = loadSnapshotWithSecrets(rootDir, name);
+      snapshot = useGlobal ? resolveSnapshot(rootDir, rootDir, name) : loadSnapshotWithSecrets(rootDir, name);
     } catch (e) {
       log(`  ⚠ 订阅 [${name}] 快照解析失败，跳过：${e.message}`);
       continue;
@@ -369,7 +393,7 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
   };
 }
 
-function renderOpenCodeProviders(subs) {
+export function renderOpenCodeProviders(subs) {
   const blocks = [];
   for (const sub of subs) {
     const models = sub.models
@@ -402,7 +426,7 @@ function renderOpenCodeProviders(subs) {
   return blocks.join(',\n') + (blocks.length ? ',\n' : '');
 }
 
-function renderCodeBuddyModels(subs) {
+export function renderCodeBuddyModels(subs) {
   const idCount = new Map();
   for (const sub of subs) for (const m of sub.models) idCount.set(m.id, (idCount.get(m.id) || 0) + 1);
   const entries = [];
@@ -427,7 +451,7 @@ function renderCodeBuddyModels(subs) {
   return entries.join(',\n') + (entries.length ? ',\n' : '');
 }
 
-const DEFAULT_OPENCODE_MODEL = 'opencode/deepseek-v4-flash-free';
+export const DEFAULT_OPENCODE_MODEL = 'opencode/deepseek-v4-flash-free';
 
 function extractExistingModel(targetPath) {
   if (!fs.existsSync(targetPath)) return null;
@@ -440,7 +464,7 @@ function extractExistingModel(targetPath) {
   }
 }
 
-function applySlotKeyPlaceholders(text, subs, slotKey) {
+export function applySlotKeyPlaceholders(text, subs, slotKey) {
   let out = text;
   for (const sub of subs) {
     if (!sub.keyPlaceholder) continue;
@@ -485,17 +509,34 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     return;
   }
 
+  const useGlobalPool = isGlobalModelPoolActive() && cfg.projectModelPool !== true;
   let rendered = fs.readFileSync(tplPath, 'utf-8');
   const vars = {
-    '{{SUBSCRIPTION_PROVIDERS}}': renderOpenCodeProviders(subs),
-    '{{OPENCODE_MODEL}}': model,
-    '{{OPENCODE_SMALL_MODEL_REF}}': smallModel,
+    '{{SUBSCRIPTION_PROVIDERS}}': useGlobalPool ? '' : renderOpenCodeProviders(subs),
+    '{{OPENCODE_MODEL}}': useGlobalPool ? (cfg.opencodeModel || '') : model,
+    '{{OPENCODE_SMALL_MODEL_REF}}': useGlobalPool ? '' : smallModel,
     '{{MCP_OPENCODE_BLOCK}}': mcpResult.skipped
       ? ''
       : renderOpenCodeMcp(mcpResult.allServers || mcpState, mcpKeys, profiles, fallbackProfile),
   };
   for (const [k, v] of Object.entries(vars)) rendered = rendered.replaceAll(k, v);
   rendered = applySlotKeyPlaceholders(rendered, subs, slotKey);
+
+  if (useGlobalPool) {
+    const doc = JSON.parse(stripJsoncComments(rendered));
+    delete doc.providers;
+    delete doc.agents;
+    if (cfg.opencodeModel) {
+      doc.model = cfg.opencodeModel;
+    } else {
+      delete doc.model;
+    }
+    const header =
+      '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n';
+    writeIfChangedAtomic(targetPath, `${header}${JSON.stringify(doc, null, 2)}\n`);
+    log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（全局模型池继承，仅维护项目级 instructions/mcp/permissions）');
+    return;
+  }
 
   writeIfChangedAtomic(targetPath, rendered);
   log(`  ✓ OpenCode 配置 opencode.jsonc 已就绪（模型 [${model}]，多账号池绑定 ${slotKey ? '槽位专属' : '默认'} Key）`);
@@ -579,9 +620,16 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
   }
 }
 
-function syncCodeBuddyModels(wt, rootDir, subs, slotKey) {
+function syncCodeBuddyModels(wt, rootDir, subs, slotKey, cfg = {}) {
   const tplPath = path.join(rootDir, '.codebuddy', 'models.template.json');
   const targetPath = path.join(wt.path, '.codebuddy', 'models.json');
+  if (isGlobalModelPoolActive() && cfg.projectModelPool !== true) {
+    if (fs.existsSync(targetPath) && !isGitTracked(wt.path, '.codebuddy/models.json')) {
+      fs.rmSync(targetPath, { force: true });
+      log('  ↧ 已清理项目级 .codebuddy/models.json（全局模型池模式，统一使用 ~/.codebuddy/models.json）');
+    }
+    return;
+  }
   if (!fs.existsSync(tplPath)) return;
   if (!fs.existsSync(path.join(wt.path, '.codebuddy'))) return;
 
@@ -781,7 +829,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     stripReadFence(localSettings);
 
     syncOpenCodeConfig(wt, rootDir, subscriptions, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile);
-    syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey);
+    syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey, cfg);
     syncCodexProjectConfig(wt, mcpResult);
     syncPiProjectConfig(wt, rootDir, subscriptions, cfg);
   }

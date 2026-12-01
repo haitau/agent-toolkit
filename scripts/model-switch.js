@@ -25,8 +25,8 @@ import {
   rotateSlotSalt,
   writeFileAtomic,
   patchMachineState,
-  listSnapshotNames,
-  loadSnapshotWithSecrets,
+  listAvailableSnapshots,
+  resolveSnapshot,
   loadOptionalPrivateHooks,
   isDirectRun,
 } from './agents-core.js';
@@ -52,7 +52,7 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
   const rootDir = findMainRepo(cwd);
 
   if (!name) {
-    const snapshots = listSnapshotNames(cwd).length > 0 ? listSnapshotNames(cwd) : listSnapshotNames(rootDir);
+    const snapshots = listAvailableSnapshots(cwd, rootDir);
     const lines = [
       '用法: pnpm model:switch <name>             切换当前工作区 Claude Code 端点（写 .claude/settings.local.json）',
       '      pnpm model:switch --all <name>       广播切换主仓 + 全部 Worktree 槽位 Claude Code 端点',
@@ -105,7 +105,7 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
 
   function switchOneSlot(wtPath, subName) {
     const localPath = path.join(wtPath, '.claude', 'settings.local.json');
-    const snapshot = loadSnapshotWithSecrets(wtPath, subName) || loadSnapshotWithSecrets(rootDir, subName);
+    const snapshot = resolveSnapshot(wtPath, rootDir, subName);
     if (!snapshot) {
       throw new Error(`快照不存在: .claude/settings.${subName}.json`);
     }
