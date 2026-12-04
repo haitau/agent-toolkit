@@ -229,51 +229,79 @@ function sleepSync(ms) {
 
 /**
  * 基于 O_CREAT|O_EXCL 锁文件的跨进程同步互斥锁（零依赖），带过期与死进程回收。
+ * 持锁归属由锁文件内容中的唯一 token 决定，所有获取/释放路径均回读校验，杜绝误删他人新锁。
+ * 陈锁回收先以临时目录中的 wx 凭证争抢「唯一回收权」，再二次校验锁内容未变才移除，
+ * 消除「判定陈锁 → 回收」之间的竞态窗口：后来的等待者不会覆盖/删除他人刚建立的新锁。
+ * 回收只针对 PID 已死的锁，不再对活进程的锁做 30s 强制抢占（宁可超时报错，也不破坏互斥）。
  */
 export function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 30000, retryMs = 10 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
-  while (true) {
+  const token = `${process.pid}:${crypto.randomBytes(8).toString('hex')}`;
+  const tokenLine = `${token}\n`;
+  const claimPath = path.join(
+    os.tmpdir(),
+    `agent-toolkit-lock-${crypto.createHash('sha256').update(lockPath).digest('hex').slice(0, 16)}.claim`,
+  );
+  const isOwner = () => {
+    try { return fs.readFileSync(lockPath, 'utf-8').trim() === token; } catch { return false; }
+  };
+  let owned = false;
+
+  while (!owned) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      try {
-        fs.writeFileSync(fd, `${process.pid}\n`, 'utf-8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      try {
-        return fn();
-      } finally {
-        try { fs.unlinkSync(lockPath); } catch {}
-      }
+      try { fs.writeFileSync(fd, tokenLine, 'utf-8'); } finally { fs.closeSync(fd); }
+      owned = isOwner();
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
-      let recovered = false;
-      try {
-        const st = fs.statSync(lockPath);
-        const ageMs = Date.now() - st.mtimeMs;
-        if (ageMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          recovered = true;
-        } else if (ageMs > 200) {
-          const pid = parseInt(fs.readFileSync(lockPath, 'utf-8').trim(), 10);
-          if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-            try {
-              process.kill(pid, 0);
-            } catch (killErr) {
-              if (killErr.code === 'ESRCH') {
-                fs.unlinkSync(lockPath);
-                recovered = true;
-              }
-            }
-          }
-        }
-      } catch {}
-      if (recovered) continue;
-      if (Date.now() >= deadline) {
-        throw new Error(`获取状态文件锁超时 (${lockPath})`);
+    }
+    if (owned) break;
+
+    let staleContent = null;
+    try {
+      const st = fs.statSync(lockPath);
+      const ageMs = Date.now() - st.mtimeMs;
+      const content = fs.readFileSync(lockPath, 'utf-8').trim();
+      const pid = parseInt(content.split(':')[0], 10);
+      let alive = false;
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try { process.kill(pid, 0); alive = true; } catch (killErr) { if (killErr.code !== 'ESRCH') alive = true; }
       }
-      sleepSync(retryMs);
+      if (!alive && ageMs > 200) staleContent = content;
+    } catch {}
+
+    if (staleContent !== null) {
+      let claimFd = null;
+      try {
+        claimFd = fs.openSync(claimPath, 'wx');
+      } catch (claimErr) {
+        if (claimErr.code !== 'EEXIST') throw claimErr;
+        // 凭证持有者崩溃会留下陈凭证，按同一阈值回收后下一轮重试
+        try { if (Date.now() - fs.statSync(claimPath).mtimeMs > staleMs) fs.unlinkSync(claimPath); } catch {}
+      }
+      if (claimFd !== null) {
+        try {
+          fs.writeFileSync(claimFd, tokenLine, 'utf-8');
+          // 二次校验：锁仍是判定时那份内容才移除；否则已有他人合法持锁，放弃本轮回收
+          if (fs.readFileSync(lockPath, 'utf-8').trim() === staleContent) fs.unlinkSync(lockPath);
+        } catch {
+        } finally {
+          fs.closeSync(claimFd);
+          try { fs.unlinkSync(claimPath); } catch {}
+        }
+      }
+    }
+
+    if (Date.now() >= deadline) throw new Error(`获取状态文件锁超时 (${lockPath})`);
+    sleepSync(retryMs);
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (isOwner()) {
+      try { fs.unlinkSync(lockPath); } catch {}
     }
   }
 }

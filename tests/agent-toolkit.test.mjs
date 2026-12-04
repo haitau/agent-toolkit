@@ -14,7 +14,7 @@ const SCRIPTS_DIR = fs.existsSync(path.join(TOOLKIT_ROOT, 'scripts', 'agents-cor
   : path.resolve(TOOLKIT_ROOT, '..');
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
 
-const { STATE_FILE, patchMachineState, readMachineStateRaw } = await import(
+const { STATE_FILE, patchMachineState, readMachineStateRaw, withFileLock } = await import(
   path.join(SCRIPTS_DIR, 'agents-core.js')
 );
 const {
@@ -524,6 +524,118 @@ test('.machine-state.json 并发写互斥锁：多进程并行更新无后写覆
     patchMachineState(dir, { recovered: true });
     assert.equal(readMachineStateRaw(dir).recovered, true);
     assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('I1 写前自检：拒绝覆写受 Git 追踪的生成物（.mcp.json）', () => {
+  const base = makeTempDir('tracked-guard-');
+  const repo = path.join(base, 'app');
+  const noGlobalEnv = { AGENTS_SNAPSHOTS_DIR: path.join(base, 'no-global') };
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    initGitRepo(repo, 'main');
+    fs.mkdirSync(path.join(repo, '.agents', 'rules'), { recursive: true });
+    writeJson(path.join(repo, '.claude', 'settings.sub1.json'), {
+      env: {
+        ANTHROPIC_AUTH_TOKEN: 'tok-sub1',
+        ANTHROPIC_BASE_URL: 'https://api.example.com/v1',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'flash',
+        ANTHROPIC_DEFAULT_SONNET_MODEL: 'pro',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'max',
+      },
+    });
+    writeJson(path.join(repo, 'agents.config.json'), {
+      defaultSubscription: 'sub1',
+      mcp: {
+        defaultProfile: 'alpha',
+        keys: { tok1: 'sub1' },
+        requiredKeys: { alpha: ['tok1'] },
+        profiles: { alpha: { svc: { type: 'http', url: 'https://mcp.example.com', token: '${tok1}' } } },
+      },
+    });
+    const originalMcp = '{\n  "mcpServers": {\n    "handcrafted": { "type": "http", "url": "https://keep.example.com" }\n  }\n}\n';
+    fs.writeFileSync(path.join(repo, '.mcp.json'), originalMcp, 'utf-8');
+    git(repo, ['add', '.mcp.json', 'agents.config.json']);
+    git(repo, ['commit', '-m', 'track mcp']);
+
+    const res = runNode(SYNC_SCRIPT, [], repo, noGlobalEnv);
+    assert.notEqual(res.status, 0, '生成物已被 git 跟踪时 agents-sync 必须拒绝覆写并退出非零');
+    assert.match(res.stderr, /拒绝覆写受 Git 追踪的生成物/);
+    assert.match(res.stderr, /git rm --cached \.mcp\.json/);
+    assert.equal(fs.readFileSync(path.join(repo, '.mcp.json'), 'utf-8'), originalMcp, 'tracked .mcp.json 内容不得被改写');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('withFileLock 释放侧 token 校验：不误删被抢占后他人新建的锁', () => {
+  const dir = makeTempDir('lock-release-');
+  const lockPath = path.join(dir, `${STATE_FILE}.lock`);
+  try {
+    withFileLock(lockPath, () => {
+      // 模拟临界区内锁被另一等待者抢占：锁文件内容已换成他人的 token
+      fs.writeFileSync(lockPath, '99999999:other-token\n', 'utf-8');
+    });
+    assert.equal(fs.existsSync(lockPath), true, '锁已被他人抢占时不得删除该锁');
+    assert.equal(fs.readFileSync(lockPath, 'utf-8').trim(), '99999999:other-token');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('withFileLock 陈锁原子抢占：多等待者并发回收后状态一致', async () => {
+  const dir = makeTempDir('lock-stale-race-');
+  const lockPath = path.join(dir, `${STATE_FILE}.lock`);
+  const coreUrl = new URL(`file://${path.join(SCRIPTS_DIR, 'agents-core.js')}`).href;
+  const workerCount = 4;
+  const iterations = 3;
+  try {
+    // 构造 mtime 已过期的陈锁（死 PID），让所有 worker 同时进入回收路径
+    fs.writeFileSync(lockPath, '99999999\n', 'utf-8');
+    const oldTime = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+
+    const workers = Array.from({ length: workerCount }, (_, idx) => {
+      const code = `
+        import { patchMachineState } from ${JSON.stringify(coreUrl)};
+        const dir = ${JSON.stringify(dir)};
+        const idx = ${idx};
+        for (let i = 0; i < ${iterations}; i++) {
+          patchMachineState(dir, (cur) => ({
+            [\`worker_\${idx}\`]: i + 1,
+            totalWrites: (cur.totalWrites || 0) + 1,
+          }));
+        }
+      `;
+      return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+          cwd: dir,
+          env: CLEAN_ENV,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('exit', (status) => {
+          if (status === 0) resolve();
+          else reject(new Error(`worker ${idx} exited ${status}: ${stderr}`));
+        });
+      });
+    });
+
+    await Promise.all(workers);
+    assert.equal(
+      readMachineStateRaw(dir).totalWrites,
+      workerCount * iterations,
+      '陈锁抢占不得造成并发写丢失',
+    );
+    assert.equal(fs.existsSync(lockPath), false, '锁文件用完必须释放清理');
+    assert.equal(
+      fs.readdirSync(dir).filter((f) => f.includes('claim')).length,
+      0,
+      '项目目录不得残留抢占临时文件',
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

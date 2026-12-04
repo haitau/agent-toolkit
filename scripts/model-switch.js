@@ -31,7 +31,7 @@ import {
   isDirectRun,
 } from './agents-core.js';
 import { loadMcpState } from './agents-registry.js';
-import { loadKeyPool } from './agents-sync.js';
+import { loadKeyPool, assertUntrackedOutput } from './agents-sync.js';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SNAPSHOT_KEYS = ['env', 'model', 'effortLevel', 'hasCompletedOnboarding'];
@@ -146,6 +146,7 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
       }
     }
 
+    assertUntrackedOutput(wtPath, '.claude/settings.local.json');
     writeFileAtomic(localPath, `${JSON.stringify(merged, null, 2)}\n`);
     return { merged, boundAccountMsg, hasPermissions: Boolean(local.permissions) };
   }

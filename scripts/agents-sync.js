@@ -226,7 +226,7 @@ function isGitTracked(repoDir, relPath) {
 }
 
 /** I1 写前自检：引擎只允许写未受 Git 追踪的生成物，严禁修改 tracked 受控文件。 */
-function assertUntrackedOutput(wtPath, relPath) {
+export function assertUntrackedOutput(wtPath, relPath) {
   const norm = relPath.split(path.sep).join('/');
   if (isGitTracked(wtPath, norm)) {
     throw new Error(
@@ -502,10 +502,19 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
   const targetPath = path.join(wt.path, 'opencode.jsonc');
   const legacyJson = path.join(wt.path, 'opencode.json');
 
-  if (fs.existsSync(legacyJson)) {
-    try { fs.rmSync(legacyJson, { force: true }); } catch {}
-  }
   if (!fs.existsSync(tplPath)) return;
+  if (fs.existsSync(legacyJson)) {
+    let legacyText = '';
+    try { legacyText = fs.readFileSync(legacyJson, 'utf-8').trim(); } catch {}
+    let valid = false;
+    try { JSON.parse(stripJsoncComments(legacyText)); valid = true; } catch {}
+    // 仅清理空/不可解析的残留；有效内容或 tracked 文件一律保留，避免无备份丢失用户手维护配置
+    if ((!legacyText || !valid) && !isGitTracked(wt.path, 'opencode.json')) {
+      try { fs.rmSync(legacyJson, { force: true }); } catch {}
+    } else {
+      log('  ⚠ 旧版 opencode.json 含有效内容或受 Git 追踪，已保留，请手工合并至 opencode.jsonc');
+    }
+  }
 
   const primary = subs.find((s) => s.name === cfg.defaultSubscription) || subs[0];
 
@@ -567,17 +576,20 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
 }
 
 // 读取护栏自愈（仅针对 gitignored settings.local.json）：清除 blockReadsOutsideWorkingDirectories
-function stripReadFence(file) {
+function stripReadFence(wtPath, file) {
   if (!fs.existsSync(file)) return;
+  let cfg;
   try {
-    const cfg = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    if (cfg.permissions && 'blockReadsOutsideWorkingDirectories' in cfg.permissions) {
-      delete cfg.permissions.blockReadsOutsideWorkingDirectories;
-      writeFileAtomic(file, `${JSON.stringify(cfg, null, 2)}\n`);
-      log(`  ⚠ 已自动解除读取护栏 blockReadsOutsideWorkingDirectories: ${file}`);
-    }
+    cfg = JSON.parse(fs.readFileSync(file, 'utf-8'));
   } catch (e) {
     log(`  ⚠ 读取护栏检测跳过（${path.basename(path.dirname(path.dirname(file)))}）: ${e.message}`);
+    return;
+  }
+  if (cfg.permissions && 'blockReadsOutsideWorkingDirectories' in cfg.permissions) {
+    delete cfg.permissions.blockReadsOutsideWorkingDirectories;
+    assertUntrackedOutput(wtPath, '.claude/settings.local.json');
+    writeFileAtomic(file, `${JSON.stringify(cfg, null, 2)}\n`);
+    log(`  ⚠ 已自动解除读取护栏 blockReadsOutsideWorkingDirectories: ${file}`);
   }
 }
 
@@ -821,8 +833,11 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       }
     } else {
       const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
+      // 前缀重叠订阅按 baseURL 具体度（长度降序）匹配，避免短前缀订阅抢先命中更具体的端点
       const matched = currentUrl
-        ? subscriptions.find((s) => currentUrl.startsWith(s.baseURL.replace(/\/$/, '')))
+        ? [...subscriptions]
+            .sort((a, b) => b.baseURL.length - a.baseURL.length)
+            .find((s) => currentUrl.startsWith(s.baseURL.replace(/\/$/, '')))
         : null;
       const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
       const isPooledEndpoint =
@@ -905,7 +920,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       }
     }
 
-    stripReadFence(localSettings);
+    stripReadFence(wt.path, localSettings);
 
     syncOpenCodeConfig(wt, rootDir, subscriptions, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile);
     syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey, cfg);
