@@ -28,6 +28,7 @@ const LEGACY_BEGIN = '# agent-toolkit local runtime';
 const COMMON = [
   '.claude/settings.local.json',
   '.machine-state.json',
+  '.machine-state.json.lock',
   '.mcp-state.json',
   '.agent-toolkit.defaults-snapshot.json',
   '.mcp.json',

@@ -98,6 +98,12 @@ node scripts/agent/skills-update.js --all --yes --update     # 仅升级 follow-
 
 零 npm 依赖，仅需 Node.js ≥ 18（远程安装模式用到内置 fetch）。缺失时 POSIX 安装壳通过 nvm 自动安装 Node；不强行安装 pnpm，`worktree-init` 按项目 lockfile 自动识别 pnpm / yarn / bun / npm；Windows 壳只检测并给 nvm-windows 指引。
 
+## 测试
+
+```sh
+node --test tests/*.test.mjs
+```
+
 ## License
 
 MIT

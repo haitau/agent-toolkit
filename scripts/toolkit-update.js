@@ -16,13 +16,14 @@
 //
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = process.cwd();
 const CONFIG_PATH = path.join(ROOT, 'agents.config.json');
 const SNAPSHOT_PATH = path.join(ROOT, '.agent-toolkit.defaults-snapshot.json');
 const SNAPSHOT_GITIGNORE_LINE = '.agent-toolkit.defaults-snapshot.json';
+const BUILD_HASH_FILE = '.build-hash';
 
 const ENGINE_FILES = [
   'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-sync.js',
@@ -431,9 +432,33 @@ function healClaudeSettings() {
   return false;
 }
 
-// agents.config.json 是否被 .gitignore 忽略（public 档：工具配置不入库，仅本地消费——
-// 引擎一律从主仓读取，不影响 worktree 渲染与升级）。
-// 必须 --no-index：check-ignore 默认查 index，已跟踪文件即使命中规则也报未忽略（存量迁移场景）
+// 受 .gitignore 策略管控的生成物/状态/本地配置候选路径（用于升级后存量跟踪残留巡检）
+const MANAGED_GITIGNORED_CANDIDATES = [
+  'agents.config.json',
+  '.mcp.json',
+  '.agents/mcp_config.json',
+  '.claude/settings.local.json',
+  '.machine-state.json',
+  '.machine-state.json.lock',
+  '.mcp-state.json',
+  '.agent-toolkit.defaults-snapshot.json',
+  'opencode.jsonc',
+  '.codebuddy/models.json',
+  '.codebuddy/settings.local.json',
+  '.codex',
+  '.pi',
+  '.claude/rules',
+  '.claude/skills',
+  '.codebuddy/rules',
+  '.codebuddy/skills',
+  '.trae/rules',
+  '.trae/skills',
+  '.trae/mcp.json',
+  '.claude/hooks',
+  '.claude/settings.json',
+  '.agents/skills',
+];
+
 function configIgnored() {
   try {
     return spawnSync('git', ['check-ignore', '-q', '--no-index', 'agents.config.json'], { stdio: 'ignore', cwd: ROOT }).status === 0;
@@ -442,13 +467,25 @@ function configIgnored() {
   }
 }
 
-// public 档存量迁移检测：忽略规则已就位但文件仍被 git 跟踪（gitignore 对已跟踪文件不生效）
-function configTrackedButIgnored() {
-  if (!configIgnored()) return false;
+// 存量迁移检测：忽略规则已就位但受管路径仍被 git 跟踪（gitignore 对已跟踪文件不生效，且会触发 agents:sync 拒绝覆写）
+export function findTrackedButIgnoredManaged(rootDir = ROOT) {
   try {
-    return execSync('git ls-files agents.config.json', { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], cwd: ROOT }).trim().length > 0;
+    const trackedRaw = execFileSync(
+      'git',
+      ['ls-files', '-z', '--', ...MANAGED_GITIGNORED_CANDIDATES],
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], cwd: rootDir },
+    );
+    const tracked = trackedRaw.split('\0').filter(Boolean);
+    if (tracked.length === 0) return [];
+    const chk = spawnSync(
+      'git',
+      ['check-ignore', '-z', '--stdin', '--no-index'],
+      { input: `${tracked.join('\0')}\0`, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], cwd: rootDir },
+    );
+    if (chk.status !== 0 || !chk.stdout) return [];
+    return chk.stdout.split('\0').filter(Boolean);
   } catch {
-    return false;
+    return [];
   }
 }
 
@@ -495,16 +532,33 @@ async function main() {
 
   const local = cfg.toolkitVersion || '';
   const engineDir = path.join(ROOT, 'scripts', 'agent');
+  const localHashPath = path.join(engineDir, BUILD_HASH_FILE);
+  const localHash = fs.existsSync(localHashPath) ? fs.readFileSync(localHashPath, 'utf-8').trim() : '';
   const missing = ENGINE_FILES.filter((f) => !fs.existsSync(path.join(engineDir, f)));
-  if (compareVersions(local, remoteVersion) >= 0 && missing.length === 0) {
+  const versionCmp = compareVersions(local, remoteVersion);
+
+  let remoteHash = '';
+  if (versionCmp <= 0) {
+    try {
+      remoteHash = (await readRemote(sourceUrl, BUILD_HASH_FILE)).trim();
+    } catch {}
+  }
+  const hashChanged =
+    versionCmp === 0 &&
+    Boolean(remoteHash) &&
+    ((Boolean(localHash) && localHash !== remoteHash) || (!localHash && !postMerge));
+
+  if (versionCmp >= 0 && missing.length === 0 && !hashChanged) {
     log(`已是最新（${local || '未标记'} ≥ ${remoteVersion}）`);
     return;
   }
 
   // 安全闸门：默认 autoUpdate=false，post-merge 仅提示不自动下载/执行远端代码（先于自刷新拦截）
   if (postMerge && updates.autoUpdate !== true) {
-    if (compareVersions(local, remoteVersion) < 0) {
+    if (versionCmp < 0) {
       log(`v${local || '?'} → v${remoteVersion} 可升级（autoUpdate 已关，不自动执行）：node scripts/agent/toolkit-update.js`);
+    } else if (hashChanged) {
+      log(`v${remoteVersion} 检测到同版本构建更新（${localHash.slice(0, 8)} → ${remoteHash.slice(0, 8)}，autoUpdate 已关，不自动执行）：node scripts/agent/toolkit-update.js`);
     } else {
       log(`检测到缺失引擎文件（${missing.join(', ')}），autoUpdate 已关，请手动执行：node scripts/agent/toolkit-update.js`);
     }
@@ -537,8 +591,8 @@ async function main() {
   }
 
   if (missing.length > 0) {
-    // 版本已最新但缺文件：只补齐，不改写版本号
-    if (compareVersions(local, remoteVersion) >= 0) {
+    // 版本已最新且无同版本构建漂移但缺文件：只补齐，不改写版本号
+    if (versionCmp >= 0 && !hashChanged) {
       const blockersHeal = dirtyPaths();
       if (blockersHeal.length) {
         log(`⚠ 工作区有未提交改动（非引擎文件），跳过补齐缺失引擎文件（${missing.join(', ')}）。commit / stash 后重跑：\n   ${blockersHeal.slice(0, 5).join('\n   ')}`);
@@ -566,7 +620,7 @@ async function main() {
     process.exit(postMerge ? 0 : 1);
   }
 
-  log(`升级 ${local || '(未标记)'} → ${remoteVersion} ...`);
+  log(`升级 ${local || '(未标记)'} → ${remoteVersion}${hashChanged ? `（构建哈希变更 ${localHash ? `${localHash.slice(0, 8)} → ` : ''}${remoteHash.slice(0, 8)}）` : ''} ...`);
   for (const f of ENGINE_FILES) {
     fs.mkdirSync(engineDir, { recursive: true });
     writeIfChanged(path.join(engineDir, f), await readRemote(sourceUrl, `scripts/${f}`));
@@ -591,6 +645,9 @@ async function main() {
   writeJsonStyled(CONFIG_PATH, prevCfg ? orderLikePrevious(prevCfg, merged) : merged);
   writeJsonStyled(SNAPSHOT_PATH, DEFAULT_AGENTS_CONFIG);
   ensureSnapshotIgnored();
+  if (remoteHash) {
+    writeIfChanged(localHashPath, `${remoteHash}\n`);
+  }
   const hookRel = ensurePostMergeHook();
 
   log(`✓ 引擎 ${ENGINE_FILES.length} 文件 + 技能包 ${skill.total} 文件（本次更新 ${skill.changed} 个）+ 自愈 hook 已刷新到 v${remoteVersion}`);
@@ -600,11 +657,17 @@ async function main() {
   for (const k of removed) log(`  - ${k}`);
   for (const k of keptCustom) log(`  ≈ ${k}（上游已废弃，本地有定制，保留请自行裁决）`);
   if (hookRel) log(`  post-merge 自愈 hook: ${hookRel}`);
+
+  const trackedIgnored = findTrackedButIgnoredManaged(ROOT);
+  if (trackedIgnored.length > 0) {
+    log(`  ⚠ 检测到 ${trackedIgnored.length} 个已由 .gitignore 忽略的受管文件仍被 git 跟踪（忽略规则对已跟踪文件不生效，且会触发 agents:sync 拒绝覆写）：`);
+    for (const p of trackedIgnored) log(`    - ${p}`);
+    const quoted = trackedIgnored.map((p) => (p.includes(' ') ? JSON.stringify(p) : p)).join(' ');
+    log(`  → 请执行：git rm --cached ${quoted} 随本次升级一并提交`);
+  }
+
   if (configIgnored()) {
     log('  agents.config.json 为 public 档本地配置（.gitignore 已忽略），无需提交');
-    if (configTrackedButIgnored()) {
-      log('  ⚠ 检测到 agents.config.json 仍被 git 跟踪（忽略规则对已跟踪文件不生效）→ 请执行 git rm --cached agents.config.json 随本次升级一并提交');
-    }
     log(`请 review 后提交：git add scripts/agent .agents/skills/agent-env-init .gitignore${pkgHealed ? ' package.json' : ''}${ccHealed ? ' .claude/settings.json' : ''}${hookRel ? ` ${path.dirname(hookRel)}` : ''}`);
   } else {
     log(`请 review 后提交：git add scripts/agent .agents/skills/agent-env-init agents.config.json .gitignore${pkgHealed ? ' package.json' : ''}${ccHealed ? ' .claude/settings.json' : ''}${hookRel ? ` ${path.dirname(hookRel)}` : ''}`);

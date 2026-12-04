@@ -260,7 +260,8 @@ node scripts/agent/skills-update.js --all --yes --update # 仅对 follow-upstrea
 - **绝不夺 `core.hooksPath`**：宿主已有 hooks 管理器（husky 等）时，post-merge 自动升级钩子写入该管理器的入口（husky → `.husky/post-merge`），既有 `pre-commit`/`pre-push` 不受影响；仅当项目本无 `hooksPath` 时才接管为 `.githooks`。曾被旧版夺权的仓库会在下次升级时自动还原宿主配置。若目标 hook 文件已存在且非本工具生成，则跳过并提示（不覆盖你的钩子）。
 - **发布传播延迟**：`raw.githubusercontent.com` 有约 5 分钟 CDN 缓存（实测发布后 `x-cache: HIT` 仍回旧 VERSION，加查询参数亦不能绕过）。若升级时机紧贴上游发布，可能读到旧版本并提示「已是最新」或按旧引擎行为执行——**稍后重跑即可**，不是引擎故障。
 - **`agents.config.json` 只做真实变更**：键级合并保持原键顺序（新键追加末尾），并按模板既有风格序列化（小对象/短数组保持内联），升级 diff 只含真实改动，不做整体重排。
-- **`.gitignore` 标记块档位自愈**：升级按块头解析既有档位（public/team/private）幂等重渲染标记块，忽略策略随版本演进自动跟进（如 public 档新增忽略 `agents.config.json`），块外用户规则不动。public 档存量项目若 `agents.config.json` 此前已被跟踪，按升级提示执行 `git rm --cached agents.config.json` 完成迁移（忽略规则对已跟踪文件不生效）。
+- **`.gitignore` 标记块档位自愈**：升级按块头解析既有档位（public/team/private）幂等重渲染标记块，忽略策略随版本演进自动跟进（如 public 档新增忽略 `agents.config.json`、三档统一忽略 `.mcp.json` 与 `.agents/mcp_config.json`），块外用户规则不动。若存量项目此前曾跟踪这些已忽略文件（例如 public 档的 `agents.config.json`，或旧 private 档的 `.mcp.json` / `.agents/mcp_config.json`），升级器会自动列出并提示执行 `git rm --cached <files>` 完成退库迁移（忽略规则对已跟踪文件不生效，且会触发 `agents:sync` 写前保护报错）。
+- **同版本构建哈希校验（`.build-hash`）**：升级器在版本号相等时会比对远端 `.build-hash` 与本地 `scripts/agent/.build-hash`，检测到同版本 rebuild 仍可自动提示/拉齐，避免版本未递增时的静默漏更新。
 
 ---
 

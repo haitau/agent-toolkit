@@ -51,6 +51,7 @@ const MANIFEST = [
 const GITIGNORE_BLOCK = `# >>> agent-toolkit runtime（public 档（公开开源）：密钥防线全开；技能/Claude 权限基线/hook 属作者个人环境不入库；换档重跑本命令，勿手改块内）
 .claude/settings.local.json
 .machine-state.json
+.machine-state.json.lock
 .mcp-state.json
 .agent-toolkit.defaults-snapshot.json
 .mcp.json

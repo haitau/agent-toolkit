@@ -221,22 +221,83 @@ export function readMachineState(rootDir, defaults = {}) {
   return raw ? { ...defaults, ...raw } : { ...defaults };
 }
 
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+/**
+ * 基于 O_CREAT|O_EXCL 锁文件的跨进程同步互斥锁（零依赖），带过期与死进程回收。
+ */
+export function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 30000, retryMs = 10 } = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`, 'utf-8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        return fn();
+      } finally {
+        try { fs.unlinkSync(lockPath); } catch {}
+      }
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let recovered = false;
+      try {
+        const st = fs.statSync(lockPath);
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          recovered = true;
+        } else if (ageMs > 200) {
+          const pid = parseInt(fs.readFileSync(lockPath, 'utf-8').trim(), 10);
+          if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+            try {
+              process.kill(pid, 0);
+            } catch (killErr) {
+              if (killErr.code === 'ESRCH') {
+                fs.unlinkSync(lockPath);
+                recovered = true;
+              }
+            }
+          }
+        }
+      } catch {}
+      if (recovered) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`获取状态文件锁超时 (${lockPath})`);
+      }
+      sleepSync(retryMs);
+    }
+  }
+}
+
 /**
  * 增量更新主仓机器状态文件（原子写入 .machine-state.json，并清理旧 .mcp-state.json 残留）。
- * 基于最新落盘内容合并 patch，绝不擦除其它域写入的字段。
+ * 基于最新落盘内容在文件锁保护下合并 patch（支持对象或 updater 函数），绝不擦除其它域写入的字段。
  */
-export function patchMachineState(rootDir, patch) {
-  const current = readMachineStateRaw(rootDir) || {};
-  const next = { ...current, ...patch };
-  for (const [k, v] of Object.entries(next)) {
-    if (v === undefined) delete next[k];
-  }
-  writeFileAtomic(path.join(rootDir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
-  const legacy = path.join(rootDir, LEGACY_STATE_FILE);
-  if (fs.existsSync(legacy)) {
-    try { fs.rmSync(legacy, { force: true }); } catch {}
-  }
-  return next;
+export function patchMachineState(rootDir, patchOrUpdater) {
+  const lockPath = path.join(rootDir, `${STATE_FILE}.lock`);
+  return withFileLock(lockPath, () => {
+    const current = readMachineStateRaw(rootDir) || {};
+    const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(current) : patchOrUpdater;
+    const next = { ...current, ...(patch || {}) };
+    for (const [k, v] of Object.entries(next)) {
+      if (v === undefined) delete next[k];
+    }
+    writeFileAtomic(path.join(rootDir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+    const legacy = path.join(rootDir, LEGACY_STATE_FILE);
+    if (fs.existsSync(legacy)) {
+      try { fs.rmSync(legacy, { force: true }); } catch {}
+    }
+    return next;
+  });
 }
 
 /** 列出指定快照目录（如 .claude 或 ~/.claude/snapshots）内全部有效订阅快照名。 */
