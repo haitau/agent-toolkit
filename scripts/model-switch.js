@@ -114,7 +114,12 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
     if (fs.existsSync(localPath)) {
       try {
         local = JSON.parse(fs.readFileSync(localPath, 'utf-8'));
-      } catch {}
+      } catch (err) {
+        throw new Error(`Claude 本地配置解析失败 (${localPath}): ${err.message}`);
+      }
+      if (!local || typeof local !== 'object' || Array.isArray(local)) {
+        throw new Error(`Claude 本地配置根节点必须为 JSON 对象 (${localPath})`);
+      }
     }
     const merged = { ...local };
     for (const key of SNAPSHOT_KEYS) {

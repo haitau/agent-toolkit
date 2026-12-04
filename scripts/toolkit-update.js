@@ -4,14 +4,15 @@
 //
 // 用法：
 //   node scripts/agent/toolkit-update.js               # 手动升级：检查远程版本并执行
-//   node scripts/agent/toolkit-update.js --post-merge  # git post-merge hook 调用（档 B 全自动）
+//   node scripts/agent/toolkit-update.js --post-merge  # git post-merge hook 调用（默认仅检查并提示）
 //
-// 档 B 语义：
+// 升级策略：
 //   - 读 agents.config.json 的 toolkitVersion 与 updates 段（autoUpdate / sourceUrl）
-//   - 取远程 VERSION（手动 30s×3 / post-merge 8s×2，容忍高延迟抖动网络；post-merge 失败静默 exit 0——不打扰离线/内网隔离的同事）
-//   - 远程更新且工作区干净 → 自动覆盖 scripts/agent/ 引擎与 skill 本体；agents.config.json
-//     键级合并：用户已填值保留、新键补默认、废弃键经 defaults-snapshot 比对后移除（定制过的保留并提示）
-//   - 脏区 / autoUpdate 关闭 → 退回提示；sourceUrl 支持本地目录（内网镜像 / file 挂载）
+//   - 默认 autoUpdate=false：--post-merge 仅拉取 VERSION 提示新版本，不下载也不执行远端代码
+//   - 显式设 autoUpdate=true 且工作区干净时，--post-merge 才自动升级
+//   - 取远程 VERSION（手动 30s×3 / post-merge 8s×2，post-merge 网络失败静默 exit 0）
+//   - agents.config.json 键级合并：用户已填值保留、新键补默认、废弃键经 defaults-snapshot 比对后移除（定制过的保留并提示）
+//   - 脏区 → 退回提示；sourceUrl 支持本地目录（内网镜像 / file 挂载）
 //
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,7 +45,8 @@ function readJson(p) { return JSON.parse(fs.readFileSync(p, 'utf-8')); }
 export function compareVersions(local, remote) {
   const pa = String(local || '').split('.').map((x) => parseInt(x, 10) || 0);
   const pb = String(remote || '').split('.').map((x) => parseInt(x, 10) || 0);
-  for (let i = 0; i < 2; i++) {
+  const len = Math.max(pa.length, pb.length, 2);
+  for (let i = 0; i < len; i++) {
     if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0) ? -1 : 1;
   }
   return 0;
@@ -491,6 +493,24 @@ async function main() {
     process.exit(1);
   }
 
+  const local = cfg.toolkitVersion || '';
+  const engineDir = path.join(ROOT, 'scripts', 'agent');
+  const missing = ENGINE_FILES.filter((f) => !fs.existsSync(path.join(engineDir, f)));
+  if (compareVersions(local, remoteVersion) >= 0 && missing.length === 0) {
+    log(`已是最新（${local || '未标记'} ≥ ${remoteVersion}）`);
+    return;
+  }
+
+  // 安全闸门：默认 autoUpdate=false，post-merge 仅提示不自动下载/执行远端代码（先于自刷新拦截）
+  if (postMerge && updates.autoUpdate !== true) {
+    if (compareVersions(local, remoteVersion) < 0) {
+      log(`v${local || '?'} → v${remoteVersion} 可升级（autoUpdate 已关，不自动执行）：node scripts/agent/toolkit-update.js`);
+    } else {
+      log(`检测到缺失引擎文件（${missing.join(', ')}），autoUpdate 已关，请手动执行：node scripts/agent/toolkit-update.js`);
+    }
+    return;
+  }
+
   // 自举自愈（一）：本文件也可能已过期——先把远端升级引擎自身拉下来比对，内容有变则替换并用新引擎重跑。
   // 必要性：内联的 ENGINE_FILES 是「本进程编译期」清单，旧版引擎不认识上游新增的出厂脚本；
   // 若先由旧引擎跑完并写下新版本号，版本闸将短路，新文件永远到不了已装项目。
@@ -516,17 +536,6 @@ async function main() {
     if (!postMerge) log(`⚠ 升级引擎自刷新检查跳过：${e.message}`);
   }
 
-  const local = cfg.toolkitVersion || '';
-  const engineDir = path.join(ROOT, 'scripts', 'agent');
-  // 缺失文件自愈：版本号相同也必须补齐——覆盖「上游引擎清单扩容」与「本地误删」两种情形。
-  // 关键：本文件内联的 ENGINE_FILES 是「本进程编译期」清单，旧版引擎不认识上游新增脚本，
-  // 若不看缺失就直接改版本号，新文件将永远到不了已装项目（历史存量下游升级实测踩中）。
-  const missing = ENGINE_FILES.filter((f) => !fs.existsSync(path.join(engineDir, f)));
-  if (compareVersions(local, remoteVersion) >= 0 && missing.length === 0) {
-    log(`已是最新（${local || '未标记'} ≥ ${remoteVersion}）`);
-    return;
-  }
-
   if (missing.length > 0) {
     // 版本已最新但缺文件：只补齐，不改写版本号
     if (compareVersions(local, remoteVersion) >= 0) {
@@ -549,11 +558,6 @@ async function main() {
       return;
     }
     log(`补齐缺失引擎文件 ${missing.length} 个：${missing.join(', ')}`);
-  }
-
-  if (postMerge && updates.autoUpdate === false) {
-    log(`v${local || '?'} → v${remoteVersion} 可升级（autoUpdate 已关，不自动执行）：node scripts/agent/toolkit-update.js`);
-    return;
   }
 
   const blockers = dirtyPaths();

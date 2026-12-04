@@ -31,12 +31,16 @@ export function isGlobalModelPoolActive() {
 export function readGlobalPoolMeta() {
   const metaPath = path.join(getGlobalSnapshotsDir(), GLOBAL_POOL_META_FILE);
   if (!fs.existsSync(metaPath)) return {};
+  let parsed;
   try {
-    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+    parsed = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+  } catch (err) {
+    throw new Error(`全局快照池元数据解析失败 (${metaPath}): ${err.message}`);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`全局快照池元数据根节点必须为 JSON 对象 (${metaPath})`);
+  }
+  return parsed;
 }
 
 function runGit(args, cwd = process.cwd()) {
@@ -192,17 +196,21 @@ export function writeIfChangedAtomic(filePath, content, mode = null) {
   return true;
 }
 
-/** 读取主仓机器状态原始 JSON（兼容旧 .mcp-state.json）。 */
+/** 读取主仓机器状态原始 JSON（兼容旧 .mcp-state.json）；存在但损坏时显式抛出异常以免静默丢状态。 */
 export function readMachineStateRaw(rootDir) {
   for (const f of [STATE_FILE, LEGACY_STATE_FILE]) {
     const p = path.join(rootDir, f);
     if (!fs.existsSync(p)) continue;
+    let parsed;
     try {
-      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    } catch {
-      return null;
+      parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+    } catch (err) {
+      throw new Error(`状态文件解析失败 (${p}): ${err.message}`);
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`状态文件根节点必须为 JSON 对象 (${p})`);
+    }
+    return parsed;
   }
   return null;
 }
@@ -262,19 +270,34 @@ export function listAvailableSnapshots(wtDir, rootDir) {
   return Array.from(names).sort();
 }
 
-/** 从指定快照目录读取订阅快照并合并同目录 .secrets.json（无文件返回 null）。 */
+/** 从指定快照目录读取订阅快照并合并同目录 .secrets.json（无文件返回 null；JSON 损坏显式报错）。 */
 export function loadSnapshotFromDir(snapDir, name) {
   const snapPath = path.join(snapDir, `settings.${name}.json`);
   if (!fs.existsSync(snapPath)) return null;
-  const base = JSON.parse(fs.readFileSync(snapPath, 'utf-8'));
+  let base;
+  try {
+    base = JSON.parse(fs.readFileSync(snapPath, 'utf-8'));
+  } catch (err) {
+    throw new Error(`订阅快照解析失败 (${snapPath}): ${err.message}`);
+  }
+  if (!base || typeof base !== 'object' || Array.isArray(base)) {
+    throw new Error(`订阅快照根节点必须为 JSON 对象 (${snapPath})`);
+  }
   const secretsPath = path.join(snapDir, `settings.${name}.secrets.json`);
   if (fs.existsSync(secretsPath)) {
+    let secretsParsed;
     try {
-      const secretsEnv = JSON.parse(fs.readFileSync(secretsPath, 'utf-8'))?.env;
-      if (secretsEnv && typeof secretsEnv === 'object') {
-        base.env = { ...(base.env || {}), ...secretsEnv };
-      }
-    } catch {}
+      secretsParsed = JSON.parse(fs.readFileSync(secretsPath, 'utf-8'));
+    } catch (err) {
+      throw new Error(`订阅密钥文件解析失败 (${secretsPath}): ${err.message}`);
+    }
+    if (!secretsParsed || typeof secretsParsed !== 'object' || Array.isArray(secretsParsed)) {
+      throw new Error(`订阅密钥文件根节点必须为 JSON 对象 (${secretsPath})`);
+    }
+    const secretsEnv = secretsParsed.env;
+    if (secretsEnv && typeof secretsEnv === 'object') {
+      base.env = { ...(base.env || {}), ...secretsEnv };
+    }
   }
   return base;
 }

@@ -9,9 +9,9 @@
 //   public  — GitHub 公开开源：技能/权限基线/hook/agents.config.json 纯属作者个人环境，一律不入库；密钥防线全开
 //             （引擎一律从主仓读取 agents.config.json，不入库不影响 worktree 渲染与 toolkit 升级）
 //   team    — 多人协作/公司（默认档）：项目自有技能与 Claude 权限基线/hook 入库共享，
-//             仅安装引导包 agent-env-init 与密钥/本机运行时忽略
-//   private — 个人私密：快照（含 Key）、项目 MCP、技能、权限基线全部入库双机漫游，
-//             仅忽略槽位专属渲染产物、本机软链与依赖
+//             仅安装引导包 agent-env-init、本地快照与运行时渲染产物忽略
+//   private — 个人私密：快照（含 Key）、技能、权限基线入库双机漫游，
+//             仅忽略本机运行时渲染产物（含 .mcp.json/.agents/mcp_config.json）、软链与依赖
 //
 // 幂等：以 "# >>> agent-toolkit runtime" / "# <<< agent-toolkit runtime" 标记对管理区块，
 // 重复执行只替换块内、块外用户内容不动；兼容 v20261020.3 及更早的单标记旧块（旧块恒在文件尾，整段迁移）。
@@ -24,12 +24,14 @@ const BEGIN = '# >>> agent-toolkit runtime';
 const END = '# <<< agent-toolkit runtime';
 const LEGACY_BEGIN = '# agent-toolkit local runtime';
 
-// 三档共同忽略：本机渲染产物（含槽位专属 Key）、AGENTS_REGISTRY 派生软链、依赖
+// 三档共同忽略：本机渲染产物（含槽位专属 Key 与项目级 MCP 广播产物）、AGENTS_REGISTRY 派生软链、依赖
 const COMMON = [
   '.claude/settings.local.json',
   '.machine-state.json',
   '.mcp-state.json',
   '.agent-toolkit.defaults-snapshot.json',
+  '.mcp.json',
+  '.agents/mcp_config.json',
   '.agents/plugins/**/mcp_config.json',
   'opencode.jsonc',
   '.codebuddy/models.json',
@@ -51,8 +53,6 @@ const SNAPSHOT_GUARD = [
   '.claude/settings.*.secrets.json',
   '.claude/settings.*.json',
   '!.claude/settings.sample.json',
-  '.mcp.json',
-  '.agents/mcp_config.json',
 ];
 
 const PROFILES = {
@@ -69,7 +69,7 @@ const PROFILES = {
   },
   team: {
     alias: ['team', 'multi'],
-    header: 'team 档（多人协作/公司）：项目自有技能与权限基线/hook 入库共享；密钥与引导包不入库',
+    header: 'team 档（多人协作/公司）：项目自有技能与权限基线/hook 入库共享；引导包、订阅快照与运行产物不入库',
     extra: [
       ...SNAPSHOT_GUARD,
       '.agents/skills/agent-env-init/',
@@ -77,7 +77,7 @@ const PROFILES = {
   },
   private: {
     alias: ['private'],
-    header: 'private 档（个人私密）：快照/项目 MCP/技能/权限基线全部入库漫游；仅本机运行时与软链忽略',
+    header: 'private 档（个人私密）：快照（含 Key）/技能/权限基线入库漫游；运行时渲染产物与软链忽略',
     extra: [],
   },
 };
@@ -139,8 +139,8 @@ function main() {
   }
   const hints = {
     public: '技能包、.claude/hooks/、.claude/settings.json、agents.config.json 均不入库；clone 者跑 install.sh 本地生成，agents.config.json 由作者本地维护',
-    team: '项目自有技能、.claude/hooks/、.claude/settings.json 随仓共享；agent-env-init 引导包与密钥不入库',
-    private: '快照/项目 MCP/技能全部入库；确认 .claude/settings.*.json 等未被其他规则忽略',
+    team: '项目自有技能、.claude/hooks/、.claude/settings.json 随仓共享；agent-env-init 引导包与本地订阅快照不入库（共享 MCP 定义放 agents.config.json）',
+    private: '快照/技能/权限基线全部入库；.mcp.json 与 .agents/mcp_config.json 统一忽略（共享 MCP 定义放 agents.config.json）',
   };
   log(`  ${hints[profile]}`);
 }

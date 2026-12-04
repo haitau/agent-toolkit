@@ -53,6 +53,8 @@ const GITIGNORE_BLOCK = `# >>> agent-toolkit runtime（public 档（公开开源
 .machine-state.json
 .mcp-state.json
 .agent-toolkit.defaults-snapshot.json
+.mcp.json
+.agents/mcp_config.json
 .agents/plugins/**/mcp_config.json
 opencode.jsonc
 .codebuddy/models.json
@@ -70,8 +72,6 @@ node_modules/
 .claude/settings.*.secrets.json
 .claude/settings.*.json
 !.claude/settings.sample.json
-.mcp.json
-.agents/mcp_config.json
 .agents/skills/
 .claude/hooks/
 .claude/settings.json
@@ -181,7 +181,7 @@ async function main() {
   if (!fs.existsSync(ccSettingsPath)) {
     fs.mkdirSync(path.dirname(ccSettingsPath), { recursive: true });
     fs.writeFileSync(ccSettingsPath, files['templates/claude-settings.template.json'], 'utf-8');
-    log('✓ Claude Code 权限基线已落地（.claude/settings.json）——黑名单反转：Bash 默认放行，sudo/rm -rf/git push 等危险门 ask 前置确认，git clean 硬拦');
+    log('✓ Claude Code 权限基线已落地（.claude/settings.json）——低弹窗便利基线：Bash 与 git 系默认放行，sudo 设 ask 前置确认，rm -rf / git reset --hard / git clean 设 deny 硬拦');
   } else {
     log('ℹ .claude/settings.json 已存在，跳过权限基线写入以保护既有配置');
   }

@@ -222,20 +222,24 @@ export function generateAntigravityMcpJson(stateOrServers, keys, profiles = MCP_
   return { mcpServers: agyServers };
 }
 
+export function formatTomlKey(key) {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(String(key));
+}
+
 export function renderCodexMcpToml(allServers) {
   if (!allServers || Object.keys(allServers).length === 0) return '';
   const lines = [];
   for (const [name, cfg] of Object.entries(allServers)) {
-    lines.push(`[mcp_servers.${name}]`);
+    lines.push(`[mcp_servers.${formatTomlKey(name)}]`);
     for (const [k, v] of Object.entries(cfg)) {
       if (k === 'type') continue;
       // Claude .mcp.json 的 headers 键对应 Codex 原生 http_headers
-      const tomlKey = k === 'headers' ? 'http_headers' : k;
+      const tomlKey = formatTomlKey(k === 'headers' ? 'http_headers' : k);
       if (Array.isArray(v)) {
         lines.push(`${tomlKey} = [${v.map((x) => JSON.stringify(x)).join(', ')}]`);
       } else if (typeof v === 'object' && v !== null) {
         const inner = Object.entries(v)
-          .map(([ik, iv]) => `${JSON.stringify(ik)} = ${JSON.stringify(iv)}`)
+          .map(([ik, iv]) => `${formatTomlKey(ik)} = ${JSON.stringify(iv)}`)
           .join(', ');
         lines.push(`${tomlKey} = { ${inner} }`);
       } else {

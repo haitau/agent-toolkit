@@ -153,32 +153,43 @@ export async function main(cwd = process.cwd()) {
   }
 
   // 4. 同步远端
-  log(`正在同步远端 origin/${mainBranch}...`);
-  run('git fetch origin', { cwd, ignoreError: true });
-
-  const unpushed = run(`git log origin/${mainBranch}..HEAD --oneline`, { cwd, ignoreError: true });
-  const unpushedCount = unpushed ? unpushed.split('\n').filter(Boolean).length : 0;
-  const behind = run(`git log HEAD..origin/${mainBranch} --oneline`, { cwd, ignoreError: true });
-  const behindCount = behind ? behind.split('\n').filter(Boolean).length : 0;
-
-  // 5. Push Gate（默认不自动 push）
-  const shouldPush = process.env.WORKTREE_SYNC_PUSH === 'true';
-  if (unpushedCount > 0 || behindCount > 0) {
-    if (shouldPush) {
-      if (behindCount > 0) {
-        log(`远端领先 ${behindCount} 个提交，以保留合并结构方式同步: git rebase --rebase-merges origin/${mainBranch}...`);
-        run(`git rebase --rebase-merges origin/${mainBranch}`, { cwd });
-      }
-      log(`正在推送最新 [${mainBranch}] 到远端...`);
-      run(`git push origin ${mainBranch}`, { cwd });
-      log(`✓ 成功推送到远端 ${mainBranch}！`);
-    } else {
-      log(`📋 主分支有 ${unpushedCount} 个提交待推送（本轮合并 ${mergedCount} 个，远端领先 ${behindCount} 个）。推送需显式授权：`);
-      log('   WORKTREE_SYNC_PUSH=true pnpm worktree:sync');
-      log(`   或手动: git push origin ${mainBranch}`);
-    }
+  const hasOrigin = Boolean(run('git remote get-url origin', { cwd, ignoreError: true }));
+  if (!hasOrigin) {
+    log('ℹ 未配置 origin 远端，跳过远端同步');
   } else {
-    log('远端已是最新，无需推送');
+    log(`正在同步远端 origin/${mainBranch}...`);
+    const fetchRes = run('git fetch origin', { cwd, ignoreError: true });
+    const fetchFailed = fetchRes === null;
+    if (fetchFailed) {
+      log(`⚠ git fetch origin 失败，以下领先/落后计数基于本地缓存，可能已过期`);
+    }
+
+    const unpushed = run(`git log origin/${mainBranch}..HEAD --oneline`, { cwd, ignoreError: true });
+    const unpushedCount = unpushed ? unpushed.split('\n').filter(Boolean).length : 0;
+    const behind = run(`git log HEAD..origin/${mainBranch} --oneline`, { cwd, ignoreError: true });
+    const behindCount = behind ? behind.split('\n').filter(Boolean).length : 0;
+
+    // 5. Push Gate（默认不自动 push）
+    const shouldPush = process.env.WORKTREE_SYNC_PUSH === 'true';
+    if (unpushedCount > 0 || behindCount > 0) {
+      if (shouldPush) {
+        if (behindCount > 0) {
+          log(`远端领先 ${behindCount} 个提交，以保留合并结构方式同步: git rebase --rebase-merges origin/${mainBranch}...`);
+          run(`git rebase --rebase-merges origin/${mainBranch}`, { cwd });
+        }
+        log(`正在推送最新 [${mainBranch}] 到远端...`);
+        run(`git push origin ${mainBranch}`, { cwd });
+        log(`✓ 成功推送到远端 ${mainBranch}！`);
+      } else {
+        log(`📋 主分支有 ${unpushedCount} 个提交待推送（本轮合并 ${mergedCount} 个，远端领先 ${behindCount} 个）。推送需显式授权：`);
+        log('   WORKTREE_SYNC_PUSH=true pnpm worktree:sync');
+        log(`   或手动: git push origin ${mainBranch}`);
+      }
+    } else if (fetchFailed) {
+      log('⚠ 无法确认远端是否最新（git fetch origin 失败）');
+    } else {
+      log('远端已是最新，无需推送');
+    }
   }
 
   // 6. 反向更新各子 Worktree 分支基线到最新主分支（失败必须显式暴露并设非零退出码）

@@ -16,9 +16,9 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 | 维度 | 公开开源 / 多人团队项目（默认档） | 私人私密数字资产项目（单人私密档） |
 | :--- | :--- | :--- |
 | **安全哲学** | **Deny-by-default（绝对防泄密）** | **受控入库与双机漫游（Zero Setup on Checkout）** |
-| **快照入库策略** | 快照**拆双层**：tracked 结构版（token 留空） + gitignored 本地 `.secrets.json` | 快照**直接带 Key 入库**追踪，换机 checkout 即开箱可用 |
-| **项目 MCP 策略** | `.mcp.json` 与 `.agents/mcp_config.json` 进 `.gitignore`（防 token 泄露） | `.mcp.json` 与 `.agents/mcp_config.json` **入库追踪**，实现项目 MCP 全局漫游 |
-| **`.gitignore` 目标** | 阻断任何含密钥的配置、本地运行时产物外流 | **仅用于隔离多工位配额争抢与合并冲突**（如各槽位专属 Key 运行时文件） |
+| **快照入库策略** | 快照**全部本地维护**（`.claude/settings.<name>.json` 进 `.gitignore`，照 `settings.sample.json` 复制；可选再拆 `.secrets.json`） | 快照**直接带 Key 入库**追踪，换机 checkout 即开箱可用 |
+| **项目 MCP 策略** | **三档统一**：`.mcp.json` 与 `.agents/mcp_config.json` 均为渲染产物并进 `.gitignore`；共享 MCP 定义统一放 tracked `agents.config.json#mcp.profiles` | **三档统一**：`.mcp.json` 与 `.agents/mcp_config.json` 进 `.gitignore`；需要双机漫游的共享 MCP 放 `agents.config.json#mcp.profiles` |
+| **`.gitignore` 目标** | 阻断任何含密钥的配置、本地运行时产物外流 | **隔离多工位配额争抢、运行时渲染产物与合并冲突**（如 `.mcp.json`、`settings.local.json` 等） |
 
 ### 三大核心红线（违反即泄密或破坏版本库）
 
@@ -93,25 +93,25 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 
 ## 六、步骤 3：配置订阅快照
 
-- **公开 / 多人团队档（双层分层）**：
-  - Tracked 结构版：从 `templates/settings.sample.json` 复制为 `.claude/settings.sample.json`（或 `.claude/settings.<name>.json`，包含 baseURL/模型名/槽位配置，token 留 `""`）；
-  - Gitignored 本地版：从 `templates/settings.secrets.sample.json` 复制为 `.claude/settings.<name>.secrets.json`（仅放真实 token，由开发者本地维护）。
+- **公开 / 多人团队档（全部本地维护，gitignored）**：
+  - 按 `templates/settings.sample.json` 在本地复制为 `.claude/settings.<name>.json`，填入本地 endpoint 与 token（如需拆密钥也可额外建 `.claude/settings.<name>.secrets.json`，两者均受 `.gitignore` 忽略、不入库）；
+  - `.claude/settings.sample.json` 仅作团队模板示例，引擎列表自动排除 `sample`。
 - **私人私密档**：
-  - 可跳过拆分，快照直接包含真实 Key 入库追踪，保障换机无感漫游。
+  - 快照（`.claude/settings.<name>.json`）可直接包含真实 Key 入库追踪，保障换机无感漫游。
 - **外来快照导入**：
-  - 拷贝进项目后，须在 `agents.config.json` 的 `providers` 显式注册一行方可激活。
+  - 拷贝进项目后，可直接在 `agents.config.json` 的 `providers` 登记自定义字段（或按默认 Anthropic 形状自动纳入）。
 
 ---
 
 ## 七、步骤 4：项目级 MCP 治理与全系自动聚合扩散
 
-### 1. 项目自定义 MCP 的单一真相源（根目录 `.mcp.json`）
-用户或原有项目既有的 MCP 服务，直接在项目根目录 `.mcp.json` 中配置即可：
-- **自动聚合**：`agents:sync` 运行时，会首先读取根 `.mcp.json` 中的自定义 server，与当前托管档位（profile）的 server 自动合并为单一权威集合；
-- **跨 Agent 同构广播**：引擎会自动抹平协议差异（如 command 数组/字符串转换、env/environment 兼容、http/sse/serverUrl 转换），全量广播至：
+### 1. 共享 MCP 与本地临时自定义 MCP 分层
+- **团队/跨机共享 MCP（tracked）**：定义在 `agents.config.json#mcp.profiles` 中，随仓库共享与多槽位渲染；
+- **本地临时自定义 MCP（gitignored）**：项目根目录 `.mcp.json` 由 `agents:sync` 渲染维护，同时保留其中非托管的本地自定义 server 并广播到：
   - OpenCode：注入 `opencode.jsonc` 的 `"mcp"` 字段；
   - Antigravity：渲染至 `.agents/mcp_config.json`；
-  - CodeBuddy：自动校准 `settings.local.json` 的启停清单。
+  - CodeBuddy：自动校准 `settings.local.json` 的启停清单；
+  - Codex：渲染至 `.codex/config.toml`。
 
 ### 2. 托管档位与更新生效
 - **托管 Profiles**：定义在 `agents.config.json` 的 `mcp.profiles` 中，由 `mcp.defaultProfile` 决定激活档位；
@@ -129,11 +129,11 @@ node scripts/agent/agents-gitignore.js <public|team|private>
 
 | 档位 | 适用 | `.agents/skills/` | Claude 权限基线 `.claude/settings.json` + `.claude/hooks/` | 订阅快照 / 项目 MCP |
 | :-- | :-- | :-- | :-- | :-- |
-| **public** | GitHub 公开开源 | 整目录忽略（技能是作者个人环境） | 忽略（clone 者跑 install.sh 本地生成） | 忽略（deny-by-default） |
-| **team** | 多人协作/公司（**默认**） | 项目自有技能入库；仅 `agent-env-init/` 引导包忽略 | **入库**共享 | 密钥忽略、无 key 结构版入库 |
-| **private** | 个人私密 | 全部入库（双机漫游） | **入库** | **入库**（含 Key 快照、`.mcp.json`、`.agents/mcp_config.json`） |
+| **public** | GitHub 公开开源 | 整目录忽略（技能是作者个人环境；子 worktree 由 `agents:sync` 自动链回主仓） | 忽略（clone 者跑 install.sh 本地生成） | 全部忽略（deny-by-default） |
+| **team** | 多人协作/公司（**默认**） | 项目自有技能入库；仅 `agent-env-init/` 引导包忽略 | **入库**共享 | 快照与 `.mcp.json`/`.agents/mcp_config.json` 全部忽略（共享 MCP 放 `agents.config.json`） |
+| **private** | 个人私密 | 全部入库（双机漫游） | **入库** | 快照（含 Key）**入库**；`.mcp.json`、`.agents/mcp_config.json` 统一忽略 |
 
-三档共同忽略：`settings.local.json` 等槽位专属渲染产物（含工位 Key）、各客户端 rules/skills 软链、`.codex/`、`.pi/`、`node_modules/`、机器状态文件。命令幂等：以 `# >>> agent-toolkit runtime` 标记对管理，重跑只替换块内、块外用户规则不动；v20261020.3 及更早的单标记旧块会被整段自动迁移。public 档另忽略 `agents.config.json`（克隆者不用 toolkit，作者工具配置不污染开源仓目录树；升级引擎会按块头档位幂等重渲染块，忽略策略演进自动跟进）。
+三档共同忽略：`settings.local.json` 等槽位专属渲染产物（含工位 Key）、`.mcp.json`、`.agents/mcp_config.json`、各客户端 rules/skills 软链、`.codex/`、`.pi/`、`node_modules/`、机器状态文件。命令幂等：以 `# >>> agent-toolkit runtime` 标记对管理，重跑只替换块内、块外用户规则不动；v20261020.3 及更早的单标记旧块会被整段自动迁移。public 档另忽略 `agents.config.json`（克隆者不用 toolkit，作者工具配置不污染开源仓目录树；升级引擎会按块头档位幂等重渲染块，忽略策略演进自动跟进）。
 
 - 步骤 0 用户回答"随便/你定"→ 渲染 **team** 档并复述；
 - 团队档下用户主动要求技能随仓漫游等例外，须显式确认后再调整，不得默认放宽；
@@ -175,8 +175,8 @@ node scripts/agent/agents-gitignore.js <public|team|private>
 
 使用 `pnpm worktree:init <name>` 派生子槽位（如 `../project-feature`）进行多 Agent 并发开发时，必须遵守以下纪律：
 
-1. **槽位物理禁 push**：各常驻槽位物理禁止直接向远端 push，所有交付统一在主工作区（`master`）合并后提交推送。
-2. **`agents:sync` 不碰版本树**：`agents:sync` 只用于跨槽位分发运行时配置（`.claude/settings.local.json`、`opencode.jsonc` 等）与同构软链。**任何被 Git 追踪的文件，一律严禁在 `agents:sync` 中物理删除或覆盖**。
+1. **槽位禁止直接 push**：工作流约定子槽位不直接向远端 push，所有交付统一在主工作区（`master`）合并后提交推送（本工具不安装 `pre-push` 钩子，建议项目自配 `pre-push` 钩子兜底）。
+2. **`agents:sync` 不碰版本树**：`agents:sync` 只用于跨槽位分发 gitignored 运行时配置（`.claude/settings.local.json`、`opencode.jsonc`、`.mcp.json` 等）与同构软链。**任何被 Git 追踪的文件，一律严禁在 `agents:sync` 中物理删除或覆盖（引擎写前自检会直接拒绝并报错）**。
 3. **`worktree:sync` 统一合并与反推**：所有代码变动在主仓通过 `pnpm worktree:sync` 进行逐支合并（冲突按 A+B 无损叠加解决），并通过基线反推下发至各槽位。
 
 ---
@@ -189,10 +189,10 @@ node scripts/agent/agents-gitignore.js <public|team|private>
    - 验证在根 `.mcp.json` 中手加自定义 server 能被自动扩散到 OpenCode 与 Antigravity。
 2. 检查 `git status`：
    - **三档均应提交**：`scripts/agent/`、模板文件、`.gitignore`、`package.json`（如有）；`agents.config.json` 仅 team/private 档提交；
-   - **三档均严禁暂存**：secrets 文件、各类运行时渲染产物、所有以 `.rules`/`.skills`/`mcp.json` 结尾的软链、`node_modules/`；
-   - **public 档另严禁**：`.agents/skills/`（整目录）、`.claude/hooks/`、`.claude/settings.json`、`agents.config.json`；
-   - **team 档另严禁**：`.agents/skills/agent-env-init/` 引导包（项目自有技能与权限基线正常提交）；
-   - **private 档**：快照（含 Key）、`.mcp.json`、`.agents/mcp_config.json`、技能包均应入库；
+   - **三档均严禁暂存**：secrets 文件、`.mcp.json`、`.agents/mcp_config.json`、各类运行时渲染产物、所有以 `.rules`/`.skills`/`mcp.json` 结尾的软链、`node_modules/`；
+   - **public 档另严禁**：`.agents/skills/`（整目录）、`.claude/hooks/`、`.claude/settings.json`、`agents.config.json`、本地快照；
+   - **team 档另严禁**：`.agents/skills/agent-env-init/` 引导包、本地 `.claude/settings.<name>.json` 快照（项目自有技能与权限基线正常提交）；
+   - **private 档**：快照（含 Key）与技能包入库，`.mcp.json` 与 `.agents/mcp_config.json` 保持忽略；
    - 用 `git check-ignore` 对本档红线逐项复核，不靠目测。
 
 🛑 **CHECKPOINT 1**：交付前对照暂存区逐项过目，确保无一多余或敏感文件。
@@ -252,7 +252,7 @@ node scripts/agent/skills-update.js --all --yes --update # 仅对 follow-upstrea
 
 ## 十三、升级模式（已存在 `scripts/agent/`）
 
-- 手动升级：执行 `node scripts/agent/toolkit-update.js`；
+- 手动升级：执行 `node scripts/agent/toolkit-update.js`（默认 `updates.autoUpdate: false`，`post-merge` 仅检查并提示新版本，不自动拉取执行；需全自动时显式设 `updates.autoUpdate: true`）；
 - 仅覆盖 `scripts/agent/` 下的核心脚本（含 `skills-update.js`，升级不会触碰你的注册表——注册表是项目数据，非引擎文件）；
 - `agents.config.json` 执行键级无损合并：保留用户已定制内容，仅补齐新增配置键；
 - **自举自愈**（无需人工干预）：①升级引擎发现自身有新版本时先自我刷新再用新引擎重跑；②版本号已是最新但缺少出厂脚本时自动补齐（覆盖「上游引擎清单扩容」与「本地误删」两种情形，补齐不改写版本号）。两条保护都要求工作区干净，脏区会提示先 commit/stash。
@@ -269,7 +269,7 @@ node scripts/agent/skills-update.js --all --yes --update # 仅对 follow-upstrea
 - ❌ **反模式 1：在 `agents.config.json` 中写死真实 Token**（必须通过 `${var}` 动态插值）；
 - ❌ **反模式 2：将客户端目录下的软链接提交入库**（软链易引发跨平台断链，且单一真相源在 `.agents/`）；
 - ❌ **反模式 3：在 `agents:sync` 中物理 `rm` 受 Git 追踪的文件**（必须由 `worktree:sync` 走 Git 标准流转）；
-- ❌ **反模式 4：在常驻 Worktree 槽位直接执行 `git push`**（破坏主干管理，甚至引发远端分支覆盖）；
+- ❌ **反模式 4：在 Worktree 槽位直接执行 `git push`**（破坏主干管理，甚至引发远端分支覆盖）；
 - ❌ **反模式 5：升级时整文件盲覆盖 `agents.config.json`**（导致团队定制配置被清空）；
 - ❌ **反模式 6：凭空手写技能上游注册表**（渠道与策略必须经与 AI 对话确认；把本地深度定制的技能登记为 `follow-upstream` 会被上游覆盖，登记为 `repo-copy` 却写错 `clone_path` 会静默查不到新版）；
 - ❌ **反模式 7：在共享/团队项目里把 `skills.docsLedgerPath` 指向不存在的人读账本**（账本回写是可选能力，留空即关闭；指向不存在文件只会产生噪音）；

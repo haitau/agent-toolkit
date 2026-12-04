@@ -10,10 +10,14 @@ case "$(uname -s 2>/dev/null)" in
   *) exit 0 ;;
 esac
 
-# 已存在（实体或符号链接）则不重复建，保证幂等
-[ -e .claude/skills ] && exit 0
-[ -L .claude/skills ] && exit 0
-
-# 源目录存在才建链接；失败静默，绝不阻断会话启动
-[ -d .agents/skills ] && ln -s ../.agents/skills .claude/skills 2>/dev/null
+# 清理断链并幂等补建 .claude/skills 与 .claude/rules；失败静默，绝不阻断会话启动
+for sub in skills rules; do
+  if [ -L ".claude/$sub" ] && [ ! -e ".claude/$sub" ]; then
+    rm -f ".claude/$sub" 2>/dev/null
+  fi
+  if [ ! -e ".claude/$sub" ] && [ -d ".agents/$sub" ]; then
+    mkdir -p .claude 2>/dev/null
+    ln -s "../.agents/$sub" ".claude/$sub" 2>/dev/null
+  fi
+done
 exit 0

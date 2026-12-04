@@ -226,7 +226,7 @@ async function main() {
   console.log(`${GREEN}✓ worktree 初始化就绪！${RESET}`);
   console.log('');
   console.log(`${YELLOW}══════════════════ 槽位红线 ══════════════════${RESET}`);
-  console.log(`  ${RED}✗ 子槽位物理禁 push${RESET}：提交保留在本地分支，统一由主仓 pnpm worktree:sync 合并（Push Gate 需显式授权）`);
+  console.log(`  ${RED}✗ 子槽位禁止直接 push${RESET}：提交保留在本地分支，统一由主仓 pnpm worktree:sync 合并（Push Gate 需显式授权；建议配合 pre-push 钩子兜底）`);
   console.log(`  ${RED}✗ 外科手术式提交${RESET}：只 git add 本任务文件，严禁 git add . / commit -a`);
   console.log(`  ${GREEN}✓ 临时槽位用完立即回收${RESET}：git worktree remove + git branch -D`);
   const residentSlots = wtCfg.residentSlots || [];

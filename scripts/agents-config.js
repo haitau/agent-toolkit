@@ -34,7 +34,7 @@ export const DEFAULT_AGENTS_CONFIG = {
     mainBranch: 'master',
   },
   updates: {
-    autoUpdate: true,
+    autoUpdate: false,
     sourceUrl: 'https://raw.githubusercontent.com/haitau/agent-toolkit/main',
   },
   skills: {
@@ -55,10 +55,16 @@ function deepMerge(base, override) {
 }
 
 export function loadAgentsConfig(rootDir) {
+  const cfgPath = path.join(rootDir, 'agents.config.json');
+  if (!fs.existsSync(cfgPath)) return deepMerge(DEFAULT_AGENTS_CONFIG, {});
+  let raw;
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(rootDir, 'agents.config.json'), 'utf-8'));
-    return deepMerge(DEFAULT_AGENTS_CONFIG, raw);
-  } catch {
-    return deepMerge(DEFAULT_AGENTS_CONFIG, {});
+    raw = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+  } catch (err) {
+    throw new Error(`配置文件解析失败 (${cfgPath}): ${err.message}`);
   }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`配置文件根节点必须为 JSON 对象 (${cfgPath})`);
+  }
+  return deepMerge(DEFAULT_AGENTS_CONFIG, raw);
 }

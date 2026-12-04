@@ -86,7 +86,7 @@ function ensureLink(linkPath, targetPath) {
   fs.symlinkSync(path.resolve(targetPath), linkPath, IS_WIN ? 'junction' : 'dir');
 }
 
-function ensureFileLink(linkPath, targetPath) {
+function ensureFileLink(linkPath, targetPath, { overwriteFile = false } = {}) {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   let existing = null;
   try {
@@ -96,6 +96,9 @@ function ensureFileLink(linkPath, targetPath) {
     if (resolvesTo(linkPath, targetPath)) return;
     if (existing.isSymbolicLink()) {
       fs.unlinkSync(linkPath);
+    } else if (overwriteFile && existing.isFile()) {
+      writeIfChangedAtomic(linkPath, fs.readFileSync(targetPath, 'utf-8'));
+      return;
     } else {
       log(`  ⚠ [Link Warning] 目标 ${linkPath} 为真实文件而非软链，跳过覆盖以保护本地数据`);
       return;
@@ -105,7 +108,7 @@ function ensureFileLink(linkPath, targetPath) {
   try {
     fs.symlinkSync(relTarget, linkPath, 'file');
   } catch {
-    fs.copyFileSync(targetPath, linkPath);
+    writeIfChangedAtomic(linkPath, fs.readFileSync(targetPath, 'utf-8'));
   }
 }
 
@@ -213,17 +216,28 @@ export function stripJsoncComments(text) {
 }
 
 function isGitTracked(repoDir, relPath) {
+  const norm = relPath.split(path.sep).join('/');
   try {
-    execFileSync('git', ['ls-files', '--error-unmatch', relPath], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['ls-files', '--error-unmatch', norm], { cwd: repoDir, stdio: 'ignore' });
     return true;
   } catch {
     return false;
   }
 }
 
+/** I1 写前自检：引擎只允许写未受 Git 追踪的生成物，严禁修改 tracked 受控文件。 */
+function assertUntrackedOutput(wtPath, relPath) {
+  const norm = relPath.split(path.sep).join('/');
+  if (isGitTracked(wtPath, norm)) {
+    throw new Error(
+      `拒绝覆写受 Git 追踪的生成物 [${norm}]（位于 ${wtPath}）。请先执行 git rm --cached ${norm} 并确认已加入 .gitignore`,
+    );
+  }
+}
+
 export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { includeGlobal = true } = {}) {
   const config = cfg || loadAgentsConfig(rootDir);
-  const useGlobal = includeGlobal && isGlobalModelPoolActive();
+  const useGlobal = includeGlobal && config.projectModelPool !== true && isGlobalModelPoolActive();
   const poolMeta = useGlobal ? readGlobalPoolMeta() : {};
   const providers = { ...(poolMeta.providers || {}), ...(config.providers || {}) };
   const limits = { ...MODEL_LIMITS, ...(poolMeta.modelLimits || {}), ...extraLimits, ...(config.modelLimits || {}) };
@@ -232,20 +246,21 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
     : listSnapshotNames(rootDir);
   const subs = [];
   const unknownModels = new Set();
+  const seenProviders = new Map();
 
   for (const name of names) {
     const providerName = name.replaceAll('.', '-');
+    if (seenProviders.has(providerName)) {
+      throw new Error(
+        `订阅名 [${name}] 与 [${seenProviders.get(providerName)}] 的规范化 provider 名称 [${providerName}] 冲突，请重命名其中之一`,
+      );
+    }
+    seenProviders.set(providerName, name);
     const access = providers[name] || {};
     if (!providers[name]) {
       log(`  ℹ 订阅 [${name}] 未在 providers 登记，按默认接入形状自动纳入（需自定义 urlSuffix/npm/占位符时再登记）`);
     }
-    let snapshot;
-    try {
-      snapshot = useGlobal ? resolveSnapshot(rootDir, rootDir, name) : loadSnapshotWithSecrets(rootDir, name);
-    } catch (e) {
-      log(`  ⚠ 订阅 [${name}] 快照解析失败，跳过：${e.message}`);
-      continue;
-    }
+    const snapshot = useGlobal ? resolveSnapshot(rootDir, rootDir, name) : loadSnapshotWithSecrets(rootDir, name);
     const env = snapshot?.env;
     const token = env?.ANTHROPIC_AUTH_TOKEN;
     const baseURL = env?.ANTHROPIC_BASE_URL;
@@ -331,20 +346,25 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
   const managedNames = new Set(Object.keys(activeReg));
   let preserved = 0;
   if (fs.existsSync(mcpJsonPath)) {
+    let prev;
     try {
-      const prev = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf-8'));
-      for (const [name, cfg] of Object.entries(prev.mcpServers || {})) {
-        if (!managedNames.has(name) && !(name in mcpData.mcpServers)) {
-          mcpData.mcpServers[name] = cfg;
-          preserved++;
-        }
+      prev = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf-8'));
+    } catch (err) {
+      throw new Error(`项目 MCP 配置解析失败 (${mcpJsonPath}): ${err.message}`);
+    }
+    if (!prev || typeof prev !== 'object' || Array.isArray(prev)) {
+      throw new Error(`项目 MCP 配置根节点必须为 JSON 对象 (${mcpJsonPath})`);
+    }
+    for (const [name, cfg] of Object.entries(prev.mcpServers || {})) {
+      if (!managedNames.has(name) && !(name in mcpData.mcpServers)) {
+        mcpData.mcpServers[name] = cfg;
+        preserved++;
       }
-    } catch {
-      // 旧文件损坏时按注册表重建
     }
   }
   const mcpContent = `${JSON.stringify(mcpData, null, 2)}\n`;
   if (regTotal > 0 || preserved > 0 || fs.existsSync(mcpJsonPath)) {
+    assertUntrackedOutput(wt.path, '.mcp.json');
     writeIfChangedAtomic(mcpJsonPath, mcpContent);
   }
   if (preserved > 0) {
@@ -354,7 +374,8 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
   if (fs.existsSync(mcpJsonPath)) {
     for (const rel of MCP_FILE_LINKS) {
       if (!agentDirActive(wt.path, path.dirname(rel))) continue;
-      ensureFileLink(path.join(wt.path, rel), mcpJsonPath);
+      assertUntrackedOutput(wt.path, rel);
+      ensureFileLink(path.join(wt.path, rel), mcpJsonPath, { overwriteFile: true });
     }
   }
 
@@ -362,6 +383,7 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
   const agyAgentsDir = path.join(wt.path, '.agents');
   if (fs.existsSync(agyAgentsDir) && (Object.keys(mcpData.mcpServers).length > 0 || fs.existsSync(path.join(agyAgentsDir, 'mcp_config.json')))) {
     const standardAgyMcp = path.join(agyAgentsDir, 'mcp_config.json');
+    assertUntrackedOutput(wt.path, '.agents/mcp_config.json');
     const agyData = generateAntigravityMcpJson(mcpData.mcpServers, keys, profiles, fallbackProfile);
     const agyContent = `${JSON.stringify(agyData, null, 2)}\n`;
     if (writeIfChangedAtomic(standardAgyMcp, agyContent)) {
@@ -533,11 +555,13 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     }
     const header =
       '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n';
+    assertUntrackedOutput(wt.path, 'opencode.jsonc');
     writeIfChangedAtomic(targetPath, `${header}${JSON.stringify(doc, null, 2)}\n`);
     log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（全局模型池继承，仅维护项目级 instructions/mcp/permissions）');
     return;
   }
 
+  assertUntrackedOutput(wt.path, 'opencode.jsonc');
   writeIfChangedAtomic(targetPath, rendered);
   log(`  ✓ OpenCode 配置 opencode.jsonc 已就绪（模型 [${model}]，多账号池绑定 ${slotKey ? '槽位专属' : '默认'} Key）`);
 }
@@ -565,6 +589,7 @@ function syncCodexProjectConfig(wt, mcpResult) {
     return;
   }
   const targetFile = path.join(targetDir, 'config.toml');
+  assertUntrackedOutput(wt.path, '.codex/config.toml');
   const header = `# Codex CLI 项目级配置（pnpm agents:sync 渲染，源：项目 MCP profiles）\n# 仅含 [mcp_servers.*] 段；provider/model/profile 等由 user-level 配置提供\n`;
   const mcpBlock = renderCodexMcpToml(mcpResult.allServers);
   const content = `${header}\n${mcpBlock}`;
@@ -582,8 +607,11 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
   if (fs.existsSync(targetFile)) {
     try {
       existing = JSON.parse(fs.readFileSync(targetFile, 'utf-8'));
-    } catch {
-      existing = {};
+    } catch (err) {
+      throw new Error(`Pi 项目级配置解析失败 (${targetFile}): ${err.message}`);
+    }
+    if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+      throw new Error(`Pi 项目级配置根节点必须为 JSON 对象 (${targetFile})`);
     }
   }
 
@@ -596,6 +624,7 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
       defaultSub.models[0];
     if (!primary) return;
     if (!existing.defaultProvider || !existing.defaultModel) {
+      assertUntrackedOutput(wt.path, '.pi/settings.json');
       existing.defaultProvider = defaultSub.providerName;
       existing.defaultModel = (primary.id || '').replace(/\[1m\]$/i, '');
       writeFileAtomic(targetFile, `${JSON.stringify(existing, null, 2)}\n`);
@@ -615,6 +644,8 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
     MANAGED_KEYS.piProject,
   );
   const content = `${JSON.stringify(next, null, 2)}\n`;
+  if (fs.existsSync(targetFile) && fs.readFileSync(targetFile, 'utf-8') === content) return;
+  assertUntrackedOutput(wt.path, '.pi/settings.json');
   if (writeIfChangedAtomic(targetFile, content)) {
     log(`  ✓ Pi 项目级配置已按 agentDefaults 对齐（${defaults.provider}/${defaults.model}）: ${targetFile}`);
   }
@@ -633,6 +664,7 @@ function syncCodeBuddyModels(wt, rootDir, subs, slotKey, cfg = {}) {
   if (!fs.existsSync(tplPath)) return;
   if (!fs.existsSync(path.join(wt.path, '.codebuddy'))) return;
 
+  assertUntrackedOutput(wt.path, '.codebuddy/models.json');
   let rendered = fs.readFileSync(tplPath, 'utf-8').replace(/^\s*\/\/.*$/gm, '');
   rendered = rendered.replaceAll('{{SUBSCRIPTION_MODELS}}', renderCodeBuddyModels(subs));
   rendered = applySlotKeyPlaceholders(rendered, subs, slotKey);
@@ -661,6 +693,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
   }
 
   const profiles = buildProfilesFromConfig(cfg.mcp || {});
+  const allManagedMcpNames = new Set(Object.values(profiles).flatMap((reg) => Object.keys(reg || {})));
   const fallbackProfile = getFallbackProfile(cfg.mcp || {}, profiles);
   const mcpState = loadMcpState(rootDir, { defaultGlobalDisabled: privateHooks.DEFAULT_GLOBAL_DISABLED || [] });
   const mcpKeys = buildMcpKeys(cfg, mcpState, subscriptions, privateHooks);
@@ -703,21 +736,50 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
   for (const wt of worktrees) {
     log(`➜ 正在补链与广播配置: ${wt.path}`);
     const agentsRoot = path.join(wt.path, '.agents');
-    if (!fs.existsSync(path.join(agentsRoot, 'rules')) && !fs.existsSync(path.join(agentsRoot, 'skills'))) {
+    const resolvedSsot = {};
+    for (const sub of ['rules', 'skills']) {
+      const wtSub = path.join(agentsRoot, sub);
+      const mainSub = path.join(rootDir, '.agents', sub);
+      if (fs.existsSync(wtSub)) {
+        resolvedSsot[sub] = wtSub;
+      } else if (wt.path !== rootDir && fs.existsSync(mainSub)) {
+        // public 档下 .agents/skills/ 等不入库：子 worktree 缺失时若未受 Git 追踪，自动链回主仓 SSOT
+        const relAgentsSub = `.agents/${sub}`;
+        if (!isGitTracked(wt.path, relAgentsSub)) {
+          let st = null;
+          try { st = fs.lstatSync(wtSub); } catch {}
+          if (!st || st.isSymbolicLink()) {
+            ensureLink(wtSub, mainSub);
+          }
+        }
+        resolvedSsot[sub] = fs.existsSync(wtSub) ? wtSub : mainSub;
+      }
+    }
+    if (!resolvedSsot.rules && !resolvedSsot.skills) {
       log('  ⚠ 缺少 .agents/ SSOT（rules/skills），跳过本槽位，先完成基线同步');
       continue;
     }
-    fs.mkdirSync(path.join(agentsRoot, 'rules'), { recursive: true });
 
+    const linkedSubs = new Set();
+    const missingSubs = new Set(['rules', 'skills']);
     for (const [dir, subDirs] of Object.entries(LINK_MAP)) {
       if (!agentDirActive(wt.path, dir)) continue;
       for (const sub of subDirs) {
-        if (!fs.existsSync(path.join(agentsRoot, sub))) continue;
-        ensureLink(path.join(wt.path, dir, sub), path.join(agentsRoot, sub));
+        if (!resolvedSsot[sub]) continue;
+        const relLink = `${dir}/${sub}`;
+        assertUntrackedOutput(wt.path, relLink);
+        ensureLink(path.join(wt.path, dir, sub), resolvedSsot[sub]);
+        linkedSubs.add(sub);
+        missingSubs.delete(sub);
       }
     }
     cleanupStaleLinks(wt.path);
-    log('  ✓ rules/skills 链接已就绪');
+    if (linkedSubs.size > 0) {
+      const missingNote = missingSubs.size > 0 ? `（未发现 ${Array.from(missingSubs).join('/')} 源目录，已跳过）` : '';
+      log(`  ✓ 链接已就绪（${Array.from(linkedSubs).join('/')}）${missingNote}`);
+    } else {
+      log('  ⚠ 未建立任何 rules/skills 链接（源目录不存在）');
+    }
     if (!hasSubs) {
       log('  ⚠ 无订阅快照，跳过本槽位配置渲染（仅补链）');
       continue;
@@ -738,58 +800,69 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     const localSettings = path.join(wt.path, '.claude', 'settings.local.json');
     const snapshotByName = Object.fromEntries(subscriptions.map((s) => [s.name, s]));
     const finalDisabled = mcpResult.skipped ? null : Array.from(new Set(mcpResult.regDisabled || []));
-    try {
-      let localCfg = fs.existsSync(localSettings) ? JSON.parse(fs.readFileSync(localSettings, 'utf-8')) : null;
-      let localChanged = false;
-      if (!localCfg) {
-        const defaultSub = snapshotByName[cfg.defaultSubscription];
-        if (defaultSub) {
-          localCfg = buildLocalFromSnapshot(defaultSub);
+    let localCfg = null;
+    if (fs.existsSync(localSettings)) {
+      try {
+        localCfg = JSON.parse(fs.readFileSync(localSettings, 'utf-8'));
+      } catch (e) {
+        throw new Error(`Claude Code settings.local.json 解析失败 (${localSettings}): ${e.message}`);
+      }
+      if (!localCfg || typeof localCfg !== 'object' || Array.isArray(localCfg)) {
+        throw new Error(`Claude Code settings.local.json 根节点必须为 JSON 对象 (${localSettings})`);
+      }
+    }
+    let localChanged = false;
+    if (!localCfg) {
+      const defaultSub = snapshotByName[cfg.defaultSubscription];
+      if (defaultSub) {
+        localCfg = buildLocalFromSnapshot(defaultSub);
+        localChanged = true;
+        log(`  ✓ settings.local.json 缺失，已从默认订阅 [${cfg.defaultSubscription}] 快照自愈生成`);
+      }
+    } else {
+      const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
+      const matched = currentUrl
+        ? subscriptions.find((s) => currentUrl.startsWith(s.baseURL.replace(/\/$/, '')))
+        : null;
+      const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
+      const isPooledEndpoint =
+        (matched && slotMarkers.some((m) => matched.baseURL.includes(m))) ||
+        (!matched && slotMarkers.some((m) => currentUrl.includes(m)));
+      if (isPooledEndpoint) {
+        if (slotKey && localCfg.env?.ANTHROPIC_AUTH_TOKEN !== slotKey) {
+          localCfg.env = localCfg.env || {};
+          localCfg.env.ANTHROPIC_AUTH_TOKEN = slotKey;
           localChanged = true;
-          log(`  ✓ settings.local.json 缺失，已从默认订阅 [${cfg.defaultSubscription}] 快照自愈生成`);
+          log(`  ✓ settings.local.json 已校准为槽位专属订阅 Key（绑定账号 ${accountName}）`);
         }
-      } else {
-        const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
-        const matched = currentUrl
-          ? subscriptions.find((s) => currentUrl.startsWith(s.baseURL.replace(/\/$/, '')))
-          : null;
-        const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
-        const isPooledEndpoint =
-          (matched && slotMarkers.some((m) => matched.baseURL.includes(m))) ||
-          (!matched && slotMarkers.some((m) => currentUrl.includes(m)));
-        if (isPooledEndpoint) {
-          if (slotKey && localCfg.env?.ANTHROPIC_AUTH_TOKEN !== slotKey) {
-            localCfg.env = localCfg.env || {};
-            localCfg.env.ANTHROPIC_AUTH_TOKEN = slotKey;
+      } else if (matched || currentUrl === '') {
+        const sub = matched || snapshotByName[cfg.defaultSubscription];
+        if (sub) {
+          const freshEnv = buildLocalFromSnapshot(sub).env;
+          const mergedEnv = { ...(localCfg.env || {}), ...freshEnv };
+          if (JSON.stringify(localCfg.env) !== JSON.stringify(mergedEnv)) {
+            localCfg.env = mergedEnv;
             localChanged = true;
-            log(`  ✓ settings.local.json 已校准为槽位专属订阅 Key（绑定账号 ${accountName}）`);
-          }
-        } else if (matched || currentUrl === '') {
-          const sub = matched || snapshotByName[cfg.defaultSubscription];
-          if (sub) {
-            const freshEnv = buildLocalFromSnapshot(sub).env;
-            if (JSON.stringify(localCfg.env) !== JSON.stringify(freshEnv)) {
-              localCfg.env = freshEnv;
-              localChanged = true;
-              log(`  ✓ settings.local.json env 块已刷新对齐 ${sub.name} 快照（本地 permissions 保留）`);
-            }
+            log(`  ✓ settings.local.json env 块已刷新对齐 ${sub.name} 快照（自定义 env 与 permissions 已保留）`);
           }
         }
       }
+    }
 
-      if (localCfg && finalDisabled !== null) {
-        if (JSON.stringify(localCfg.disabledMcpjsonServers || []) !== JSON.stringify(finalDisabled)) {
-          localCfg.disabledMcpjsonServers = finalDisabled;
-          localChanged = true;
-          log(`  ✓ Claude Code settings.local.json disabledMcpjsonServers 已对齐（${finalDisabled.join('/') || '空'}）`);
-        }
+    if (localCfg && finalDisabled !== null) {
+      const customDisabled = (Array.isArray(localCfg.disabledMcpjsonServers) ? localCfg.disabledMcpjsonServers : [])
+        .filter((n) => !allManagedMcpNames.has(n));
+      const mergedDisabled = Array.from(new Set([...customDisabled, ...finalDisabled]));
+      if (JSON.stringify(localCfg.disabledMcpjsonServers || []) !== JSON.stringify(mergedDisabled)) {
+        localCfg.disabledMcpjsonServers = mergedDisabled;
+        localChanged = true;
+        log(`  ✓ Claude Code settings.local.json disabledMcpjsonServers 已对齐（${mergedDisabled.join('/') || '空'}）`);
       }
+    }
 
-      if (localCfg && localChanged) {
-        writeFileAtomic(localSettings, `${JSON.stringify(localCfg, null, 2)}\n`);
-      }
-    } catch (e) {
-      log(`  ⚠ settings.local.json 校准解析跳过：${e.message}`);
+    if (localCfg && localChanged) {
+      assertUntrackedOutput(wt.path, '.claude/settings.local.json');
+      writeFileAtomic(localSettings, `${JSON.stringify(localCfg, null, 2)}\n`);
     }
 
     // CodeBuddy MCP 启停清单（.codebuddy/settings.local.json，存在即接管）
@@ -801,23 +874,29 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
         const allServerNames = Object.keys(mcpResult.allServers || {});
         let cbLocal = { enabledMcpjsonServers: [], disabledMcpjsonServers: [] };
         if (fs.existsSync(cbLocalSettings)) {
+          let parsed;
           try {
-            const parsed = JSON.parse(fs.readFileSync(cbLocalSettings, 'utf-8'));
-            cbLocal = {
-              ...parsed,
-              enabledMcpjsonServers: Array.isArray(parsed.enabledMcpjsonServers) ? parsed.enabledMcpjsonServers : [],
-              disabledMcpjsonServers: Array.isArray(parsed.disabledMcpjsonServers) ? parsed.disabledMcpjsonServers : [],
-            };
+            parsed = JSON.parse(fs.readFileSync(cbLocalSettings, 'utf-8'));
           } catch (e) {
-            log(`  ⚠ CodeBuddy settings.local.json 解析失败，重建启停清单：${e.message}`);
+            throw new Error(`CodeBuddy settings.local.json 解析失败 (${cbLocalSettings}): ${e.message}`);
           }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error(`CodeBuddy settings.local.json 根节点必须为 JSON 对象 (${cbLocalSettings})`);
+          }
+          cbLocal = {
+            ...parsed,
+            enabledMcpjsonServers: Array.isArray(parsed.enabledMcpjsonServers) ? parsed.enabledMcpjsonServers : [],
+            disabledMcpjsonServers: Array.isArray(parsed.disabledMcpjsonServers) ? parsed.disabledMcpjsonServers : [],
+          };
         }
         const newEnabled = Array.from(new Set(allServerNames));
-        const newDisabled = finalDisabled || [];
+        const customCbDisabled = cbLocal.disabledMcpjsonServers.filter((n) => !allManagedMcpNames.has(n));
+        const newDisabled = Array.from(new Set([...customCbDisabled, ...(finalDisabled || [])]));
         if (
           JSON.stringify(cbLocal.enabledMcpjsonServers) !== JSON.stringify(newEnabled) ||
           JSON.stringify(cbLocal.disabledMcpjsonServers) !== JSON.stringify(newDisabled)
         ) {
+          assertUntrackedOutput(wt.path, '.codebuddy/settings.local.json');
           cbLocal.enabledMcpjsonServers = newEnabled;
           cbLocal.disabledMcpjsonServers = newDisabled;
           writeFileAtomic(cbLocalSettings, `${JSON.stringify(cbLocal, null, 2)}\n`);

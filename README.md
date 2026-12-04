@@ -18,19 +18,19 @@ iwr -useb https://raw.githubusercontent.com/haitau/agent-toolkit/main/install.ps
 
 安装器完成四件事：装 skill 到项目 `.agents/skills/agent-env-init/` 并强制建 `.agents/rules/`、bootstrap rules/skills 链接（`.claude` 必链；`.codebuddy/.trae` 仅目录已存在时补，安装对应 Agent 后下次 sync 自动接管）、写入最严 public 档 .gitignore 防线、落地 Claude Code 权限基线（本地生效）。初始化问答确认仓库类型后，`node scripts/agent/agents-gitignore.js public|team|private` 三档切换：公开仓技能/hook/权限基线全部本地化不提交，团队档入库共享，私人档快照随仓漫游。装完对 agent 说「初始化多agent环境」，按问答完成项目接入。
 
-## 权限基线（低弹窗）
+## 权限基线（低弹窗便利基线）
 
-黑名单反转模式：Bash 默认放行，仅危险命令设门——`sudo` / `rm -rf` / `git push` / `git reset --hard` 前置确认（ask），`git clean` 硬拦（deny）；项目根外读写默认放行。Claude Code 侧在安装时写入 `.claude/settings.json`（已存在则跳过、绝不覆盖手维护配置）；OpenCode 侧随 `opencode.template.jsonc` 渲染，并自动解除误触发的读取护栏（`blockReadsOutsideWorkingDirectories`）。
+低弹窗便利模式（非强安全沙盒）：Bash 与 git 系默认放行（`git push` 不设门），仅 `sudo` 设前置确认（ask），`rm -rf` / `rm -fr` / `git clean` / `git reset --hard` 设字面拦截（deny）；读取默认放行（含家目录 `Read(~/**)`）。Claude Code 侧在安装时写入 `.claude/settings.json`（已存在则跳过、绝不覆盖手维护配置）；OpenCode 侧随 `opencode.template.jsonc` 渲染，并自动解除误触发的读取护栏（`blockReadsOutsideWorkingDirectories`）。
 
 ## 团队协作模型
 
 ```text
-tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.config.json + settings.<name>.json（无 key 结构）+ *.sample
-个人（gitignored，永不提交）    ：settings.<name>.secrets.json（仅 token）
-运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json
+tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.config.json（含托管 mcp.profiles）+ *.sample
+个人（gitignored，永不提交）    ：.claude/settings.<name>.json（可单文件，或再拆 .secrets.json）
+运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / .agents/mcp_config.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json
 ```
 
-同事接入三步：`git clone` → 照 `*.sample` 填自己的 token → `node scripts/agent/agents-sync.js`。不需要知道本仓库存在。
+同事接入三步：`git clone` → 照 `settings.sample.json` 在本地建 `.claude/settings.<name>.json` 填自己的 endpoint 与 token → `node scripts/agent/agents-sync.js`。不需要知道本仓库存在。
 
 可选：`agents.config.json` 的 `keyPool` 声明多订阅账号池，worktree 各槽位自动轮换绑定独立 Key，防并发配额争抢；未声明即整体禁用，回落单 Key。
 
@@ -49,7 +49,7 @@ tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.conf
 | `toolkit-update.js` | 手动升级引擎；正常无需手跑——见下方[升级](#升级) |
 | `skills-update.js ...` / `pnpm skills:check` | 外部技能上游跟踪，见下节 |
 
-铁律：槽位工作区**物理禁 push**，所有交付在主仓合并推送；`agents-sync` 只碰 gitignored 运行时文件，任何 tracked 文件的增删改走 `worktree-sync` 的 Git 标准流转。
+工作流约定：槽位工作区**禁止直接 push**（本工具不注入 `pre-push` 钩子，建议项目自配 `pre-push` 钩子兜底），所有交付在主仓合并推送；`agents-sync` 只碰 gitignored 运行时文件（若生成目标已被 git 跟踪会显式拒绝），任何 tracked 文件的增删改走 `worktree-sync` 的 Git 标准流转。
 
 ## 典型工作流
 
@@ -71,7 +71,7 @@ node scripts/agent/model-switch.js my-sub
 
 引擎随仓库分发（`scripts/agent/` 是项目资产），升级**不需要重跑安装器**：
 
-- **自动（默认）**：安装时挂 `post-merge` 钩子（husky 项目写 `.husky/post-merge`，无 hooks 管理器时用 `.githooks`，绝不夺权既有管理器），`git pull` 后自动检测远程 VERSION 并键级无损升级；离线/脏工作区自动退提示，不阻塞 pull。
+- **默认提示（`autoUpdate: false`）**：安装时挂 `post-merge` 钩子（husky 项目写 `.husky/post-merge`，无 hooks 管理器时用 `.githooks`，绝不夺权既有管理器），`git pull` 后仅比对远程 `VERSION` 并打印升级提示，**不自动拉取或执行远程代码**；离线不阻塞 pull。若需开启全自动升级，可在 `agents.config.json` 中显式设置 `updates.autoUpdate: true`（建议配合内网镜像或固定 tag 源）。
 - **手动**：`node scripts/agent/toolkit-update.js`。
 - `agents.config.json` 升级时只做键级合并（保留定制、新键补默认）；`raw.githubusercontent.com` 有约 5 分钟 CDN 缓存，紧贴发布时升级可能读到旧版，稍后重跑即可。
 
@@ -96,7 +96,7 @@ node scripts/agent/skills-update.js --all --yes --update     # 仅升级 follow-
 
 ## 依赖
 
-零 npm 依赖，仅需 Node.js ≥ 18（远程安装模式用到内置 fetch）。默认 pnpm 口径，缺失时 POSIX 安装壳自动构建 nvm → node → pnpm 链路；Windows 壳只检测并给 nvm-windows 指引。
+零 npm 依赖，仅需 Node.js ≥ 18（远程安装模式用到内置 fetch）。缺失时 POSIX 安装壳通过 nvm 自动安装 Node；不强行安装 pnpm，`worktree-init` 按项目 lockfile 自动识别 pnpm / yarn / bun / npm；Windows 壳只检测并给 nvm-windows 指引。
 
 ## License
 
