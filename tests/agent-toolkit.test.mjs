@@ -109,6 +109,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
         'public',
         [
           '.mcp.json',
+          'scripts/agent/.build-hash',
           '.agents/mcp_config.json',
           '.claude/settings.local.json',
           '.machine-state.json',
@@ -132,6 +133,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
         'team',
         [
           '.mcp.json',
+          'scripts/agent/.build-hash',
           '.agents/mcp_config.json',
           '.claude/settings.local.json',
           '.machine-state.json.lock',
@@ -145,6 +147,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
         'private',
         [
           '.mcp.json',
+          'scripts/agent/.build-hash',
           '.agents/mcp_config.json',
           '.claude/settings.local.json',
           '.machine-state.json.lock',

@@ -70,6 +70,7 @@ opencode.jsonc
 .trae/skills
 .trae/mcp.json
 node_modules/
+scripts/agent/.build-hash
 .claude/settings.*.secrets.json
 .claude/settings.*.json
 !.claude/settings.sample.json

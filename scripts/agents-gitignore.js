@@ -47,6 +47,7 @@ const COMMON = [
   '.trae/skills',
   '.trae/mcp.json',
   'node_modules/',
+  'scripts/agent/.build-hash',
 ];
 
 // 密钥/订阅快照防线（public/team deny-by-default；private 快照直存入库存漫游）
