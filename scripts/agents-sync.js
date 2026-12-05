@@ -303,6 +303,8 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
         sonnet: stripWin(env.ANTHROPIC_DEFAULT_SONNET_MODEL),
         opus: stripWin(env.ANTHROPIC_DEFAULT_OPUS_MODEL),
       },
+      model: snapshot.model || 'sonnet',
+      effortLevel: snapshot.effortLevel || 'high',
     });
   }
   for (const m of unknownModels) {
@@ -313,7 +315,7 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
 
 function buildLocalFromSnapshot(sub) {
   // 目录层 windowSuffix 声明经 loadSubscriptions 的 limits 合并注入 sub.models[].limit；
-  // 裸别名在此按声明补 [1m]，tracked 快照始终不带后缀（NND/oMLX 已带后缀的值幂等跳过）。
+  // 裸别名在此按声明补 [1m]，tracked 快照始终不带后缀（非托管/已带后缀的值幂等跳过）。
   const limitsById = Object.fromEntries((sub.models || []).map((m) => [m.id, m.limit]));
   return {
     hasCompletedOnboarding: true,
@@ -327,8 +329,8 @@ function buildLocalFromSnapshot(sub) {
       CLAUDE_CODE_AUTO_MODE_SERVER: '0',
       API_TIMEOUT_MS: '600000',
     }, limitsById),
-    model: 'sonnet',
-    effortLevel: 'high',
+    model: sub.model || 'sonnet',
+    effortLevel: sub.effortLevel || 'high',
   };
 }
 
@@ -837,12 +839,45 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       }
     } else {
       const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
-      // 前缀重叠订阅按 baseURL 具体度（长度降序）匹配，避免短前缀订阅抢先命中更具体的端点
-      const matched = currentUrl
-        ? [...subscriptions]
-            .sort((a, b) => b.baseURL.length - a.baseURL.length)
-            .find((s) => currentUrl.startsWith(s.baseURL.replace(/\/$/, '')))
-        : null;
+      // 前缀重叠订阅按归一化 baseURL 具体度（长度降序）筛选；同 URL 多候选时按槽位模型（剥 [1m] 后）做二级消歧，
+      // 无法唯一消歧时显式跳过，绝不盲目覆写。
+      let matched = null;
+      let ambiguousMatch = false;
+      if (currentUrl) {
+        const prefixHits = subscriptions
+          .map((s) => ({ sub: s, normBase: s.baseURL.replace(/\/$/, '') }))
+          .filter(({ normBase }) => currentUrl.startsWith(normBase))
+          .sort((a, b) => b.normBase.length - a.normBase.length);
+        if (prefixHits.length > 0) {
+          const topLen = prefixHits[0].normBase.length;
+          const candidates = prefixHits.filter((h) => h.normBase.length === topLen).map((h) => h.sub);
+          if (candidates.length === 1) {
+            matched = candidates[0];
+          } else {
+            const stripSuffix = (id) => (typeof id === 'string' ? id.replace(/\[[^\]]*\]\s*$/, '') : '');
+            const curSlots = {
+              haiku: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL),
+              sonnet: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_SONNET_MODEL),
+              opus: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_OPUS_MODEL),
+            };
+            const scored = candidates.map((s) => {
+              let score = 0;
+              for (const k of ['haiku', 'sonnet', 'opus']) {
+                if (curSlots[k] && s.slotsBase?.[k] && curSlots[k] === s.slotsBase[k]) score++;
+              }
+              return { sub: s, score };
+            });
+            const maxScore = Math.max(...scored.map((x) => x.score));
+            const topScored = maxScore > 0 ? scored.filter((x) => x.score === maxScore) : [];
+            if (topScored.length === 1) {
+              matched = topScored[0].sub;
+            } else {
+              ambiguousMatch = true;
+              log(`  ⚠ settings.local.json 存在多个同 baseURL 候选订阅 (${candidates.map((c) => c.name).join(', ')}) 且槽位模型无法唯一消歧，跳过 env 刷新`);
+            }
+          }
+        }
+      }
       const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
       const isPooledEndpoint =
         (matched && slotMarkers.some((m) => matched.baseURL.includes(m))) ||
@@ -854,7 +889,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
           localChanged = true;
           log(`  ✓ settings.local.json 已校准为槽位专属订阅 Key（绑定账号 ${accountName}）`);
         }
-      } else if (matched || currentUrl === '') {
+      } else if (!ambiguousMatch && (matched || currentUrl === '')) {
         const sub = matched || snapshotByName[cfg.defaultSubscription];
         if (sub) {
           const freshEnv = buildLocalFromSnapshot(sub).env;

@@ -27,6 +27,8 @@ import {
   patchMachineState,
   listAvailableSnapshots,
   resolveSnapshot,
+  isGlobalModelPoolActive,
+  readGlobalPoolMeta,
   loadOptionalPrivateHooks,
   decorateSlotModels,
   isDirectRun,
@@ -81,6 +83,14 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
 
   const cfg = loadAgentsConfig(rootDir);
   const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
+  const useGlobalPool = cfg.projectModelPool !== true && isGlobalModelPoolActive();
+  const poolMeta = useGlobalPool ? readGlobalPoolMeta() : {};
+  const limitsById = {
+    ...MODEL_LIMITS,
+    ...(poolMeta.modelLimits || {}),
+    ...(privateHooks.EXTRA_MODEL_LIMITS || {}),
+    ...(cfg.modelLimits || {}),
+  };
   const keyPoolMap = loadKeyPool(rootDir, cfg, privateHooks);
   const host = os.hostname();
   const state = loadMcpState(rootDir, { defaultGlobalDisabled: privateHooks.DEFAULT_GLOBAL_DISABLED || [] });
@@ -130,10 +140,13 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
       }
     }
     if (merged.env) {
-      merged.env = { ...GATEWAY_BASELINE_ENV, ...merged.env };
-      // 目录层 windowSuffix 经可选私仓扩展钩子注入合并后的 limits；裸别名在此补 [1m]，
-      // 已带后缀的值幂等跳过。公开仓无该钩子时降级为空表，行为不变。
-      const limitsById = { ...MODEL_LIMITS, ...(privateHooks.EXTRA_MODEL_LIMITS || {}) };
+      // 保留用户手工写入的非托管 env 键，清理旧快照残留的 ANTHROPIC_* 后合入新快照与基线
+      const preservedEnv = Object.fromEntries(
+        Object.entries(local.env || {}).filter(([k]) => !k.startsWith('ANTHROPIC_')),
+      );
+      merged.env = { ...preservedEnv, ...GATEWAY_BASELINE_ENV, ...merged.env };
+      // 目录层 windowSuffix 经全局池 / 可选私有扩展 / 项目配置合并注入；裸别名在此补 [1m]，
+      // 已带后缀的值幂等跳过。公开仓无扩展时降级为空表，行为不变。
       merged.env = decorateSlotModels(merged.env, limitsById);
     }
 
