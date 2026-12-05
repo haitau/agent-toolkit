@@ -38,6 +38,7 @@ import {
   loadSnapshotWithSecrets,
   resolveSnapshot,
   applyManagedKeys,
+  decorateSlotModels,
   loadOptionalPrivateHooks,
   isDirectRun,
 } from './agents-core.js';
@@ -311,9 +312,12 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
 }
 
 function buildLocalFromSnapshot(sub) {
+  // 目录层 windowSuffix 声明经 loadSubscriptions 的 limits 合并注入 sub.models[].limit；
+  // 裸别名在此按声明补 [1m]，tracked 快照始终不带后缀（NND/oMLX 已带后缀的值幂等跳过）。
+  const limitsById = Object.fromEntries((sub.models || []).map((m) => [m.id, m.limit]));
   return {
     hasCompletedOnboarding: true,
-    env: {
+    env: decorateSlotModels({
       ANTHROPIC_AUTH_TOKEN: sub.token,
       ANTHROPIC_BASE_URL: sub.baseURL,
       ANTHROPIC_DEFAULT_HAIKU_MODEL: sub.slots.haiku,
@@ -322,7 +326,7 @@ function buildLocalFromSnapshot(sub) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       CLAUDE_CODE_AUTO_MODE_SERVER: '0',
       API_TIMEOUT_MS: '600000',
-    },
+    }, limitsById),
     model: 'sonnet',
     effortLevel: 'high',
   };

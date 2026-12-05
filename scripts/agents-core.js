@@ -420,6 +420,22 @@ export function applyManagedKeys(existing, managed, keys) {
 }
 
 /**
+ * 运行时按目录声明为三个模型槽位补 [1m] 窗口后缀（零私词纯函数，公开仓无目录时限空表即安全降级）。
+ * 已带任意方括号后缀的值幂等跳过；仅当 limitsById[id].windowSuffix === true 时追加。
+ */
+export function decorateSlotModels(env, limitsById = {}) {
+  if (!env || typeof env !== 'object') return env;
+  const out = { ...env };
+  const slots = ['ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL'];
+  for (const k of slots) {
+    const raw = out[k];
+    if (typeof raw !== 'string' || !raw || /\[[^\]]*\]\s*$/.test(raw)) continue;
+    if (limitsById[raw]?.windowSuffix === true) out[k] = `${raw}[1m]`;
+  }
+  return out;
+}
+
+/**
  * 装载可选本地私有扩展钩子（不随公开 toolkit 分发）：
  * 若同目录存在 agents-private.js 则动态导入，否则返回空对象。
  */

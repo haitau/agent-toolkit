@@ -28,10 +28,11 @@ import {
   listAvailableSnapshots,
   resolveSnapshot,
   loadOptionalPrivateHooks,
+  decorateSlotModels,
   isDirectRun,
 } from './agents-core.js';
 import { loadMcpState } from './agents-registry.js';
-import { loadKeyPool, assertUntrackedOutput } from './agents-sync.js';
+import { loadKeyPool, assertUntrackedOutput, MODEL_LIMITS } from './agents-sync.js';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SNAPSHOT_KEYS = ['env', 'model', 'effortLevel', 'hasCompletedOnboarding'];
@@ -130,6 +131,10 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
     }
     if (merged.env) {
       merged.env = { ...GATEWAY_BASELINE_ENV, ...merged.env };
+      // 目录层 windowSuffix 经可选私仓扩展钩子注入合并后的 limits；裸别名在此补 [1m]，
+      // 已带后缀的值幂等跳过。公开仓无该钩子时降级为空表，行为不变。
+      const limitsById = { ...MODEL_LIMITS, ...(privateHooks.EXTRA_MODEL_LIMITS || {}) };
+      merged.env = decorateSlotModels(merged.env, limitsById);
     }
 
     let boundAccountMsg = '';
