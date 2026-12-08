@@ -175,7 +175,20 @@ export async function main(cwd = process.cwd()) {
       if (shouldPush) {
         if (behindCount > 0) {
           log(`远端领先 ${behindCount} 个提交，以保留合并结构方式同步: git rebase --rebase-merges origin/${mainBranch}...`);
-          run(`git rebase --rebase-merges origin/${mainBranch}`, { cwd });
+          try {
+            run(`git rebase --rebase-merges origin/${mainBranch}`, { cwd });
+          } catch (err) {
+            const midRebase = run('git rev-parse -q --verify REBASE_HEAD', { cwd, ignoreError: true });
+            if (midRebase !== null) {
+              log(`❌ 主分支 [${mainBranch}] rebase origin/${mainBranch} 冲突并停在中间态：`);
+              log(`   1. 在主工作区解决冲突后执行 git rebase --continue && git push origin ${mainBranch}`);
+              log('   2. 或放弃变基回退到合并前状态：git rebase --abort');
+            } else {
+              log(`❌ 主分支 [${mainBranch}] rebase 失败（非冲突态）：`);
+              log(`   错误原文：${(err.stderr || err.message || '').toString().trim().split('\n').slice(0, 3).join('\n           ')}`);
+            }
+            process.exit(1);
+          }
         }
         log(`正在推送最新 [${mainBranch}] 到远端...`);
         run(`git push origin ${mainBranch}`, { cwd });

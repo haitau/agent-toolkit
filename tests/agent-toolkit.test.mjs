@@ -12,6 +12,11 @@ const TOOLKIT_ROOT = path.resolve(TESTS_DIR, '..');
 const SCRIPTS_DIR = fs.existsSync(path.join(TOOLKIT_ROOT, 'scripts', 'agents-core.js'))
   ? path.join(TOOLKIT_ROOT, 'scripts')
   : path.resolve(TOOLKIT_ROOT, '..');
+// git commit 会向 pre-commit 钩子导出 GIT_DIR/GIT_INDEX_FILE 等变量，若不剥离，
+// 进程内 git 调用（runGit 继承 process.env）会被劫持到宿主仓而非用例的临时仓。
+for (const k of Object.keys(process.env)) {
+  if (k.startsWith('GIT_')) delete process.env[k];
+}
 const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
 
 const { STATE_FILE, patchMachineState, readMachineStateRaw, withFileLock } = await import(
