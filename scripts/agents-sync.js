@@ -454,7 +454,7 @@ export function renderOpenCodeProviders(subs) {
   return blocks.join(',\n') + (blocks.length ? ',\n' : '');
 }
 
-export function renderCodeBuddyModels(subs) {
+export function renderCodeBuddyModels(subs, catalogMeta = null) {
   const idCount = new Map();
   for (const sub of subs) for (const m of sub.models) idCount.set(m.id, (idCount.get(m.id) || 0) + 1);
   const entries = [];
@@ -463,6 +463,8 @@ export function renderCodeBuddyModels(subs) {
     const url = sub.cbUrl || sub.baseURL.replace(/\/$/, '') + (sub.cbUrlSuffix ?? sub.urlSuffix);
     for (const m of sub.models) {
       const modelId = idCount.get(m.id) > 1 ? `${m.id}@${sub.name}` : m.id;
+      // 优先从 catalog 读取能力声明，缺失时降级为 false
+      const supportsImages = catalogMeta?.capability?.[m.id]?.supportsVision ?? false;
       entries.push(
         `    {\n` +
         `      "id": ${JSON.stringify(modelId)},\n` +
@@ -471,7 +473,7 @@ export function renderCodeBuddyModels(subs) {
         `      "url": ${JSON.stringify(url)},\n` +
         `      "apiKey": ${JSON.stringify(apiKey)},\n` +
         `      "supportsToolCall": true,\n` +
-        `      "supportsImages": false,\n` +
+        `      "supportsImages": ${supportsImages},\n` +
         `    }`,
       );
     }
