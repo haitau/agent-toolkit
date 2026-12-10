@@ -18,7 +18,7 @@
 //
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadAgentsConfig } from './agents-config.js';
 import { findMainRepo, isDirectRun } from './agents-core.js';
@@ -30,8 +30,15 @@ const YELLOW = '\x1b[33m';
 const CYAN = '\x1b[36m';
 const RESET = '\x1b[0m';
 
-function run(cmd, cwd = process.cwd()) {
-  return execSync(cmd, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+function runGit(argv, cwd = process.cwd()) {
+  return execFileSync('git', argv, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+}
+
+export function isValidGitRef(ref, cwd = process.cwd()) {
+  if (typeof ref !== 'string' || ref.length === 0) return false;
+  if (ref.startsWith('-') || /[\s\x00-\x1f\x7f"'`$;|&<>\\]/.test(ref)) return false;
+  const r = spawnSync('git', ['check-ref-format', '--allow-onelevel', ref], { cwd, stdio: 'ignore' });
+  return r.status === 0;
 }
 
 function hasBin(bin) {
@@ -96,18 +103,26 @@ export function detectNodePackageManager(projectDir) {
 }
 
 function resolveBaseBranch(mainRepo, explicitBase, configuredMain) {
-  if (explicitBase) return explicitBase;
+  if (explicitBase) {
+    if (!isValidGitRef(explicitBase, mainRepo)) {
+      fail(`非法的 --base 分支/引用名: ${explicitBase}`, 2);
+    }
+    return explicitBase;
+  }
   if (configuredMain) {
+    if (!isValidGitRef(configuredMain, mainRepo)) {
+      fail(`agents.config.json#worktree.mainBranch 非法: ${configuredMain}`, 2);
+    }
     try {
-      run(`git rev-parse --verify "${configuredMain}"`, mainRepo);
+      runGit(['rev-parse', '--verify', '--end-of-options', configuredMain], mainRepo);
       return configuredMain;
     } catch {}
   }
   try {
-    return run('git symbolic-ref refs/remotes/origin/HEAD', mainRepo).replace(/^refs\/remotes\/origin\//, '');
+    return runGit(['symbolic-ref', 'refs/remotes/origin/HEAD'], mainRepo).replace(/^refs\/remotes\/origin\//, '');
   } catch {}
   try {
-    const cur = run('git branch --show-current', mainRepo);
+    const cur = runGit(['branch', '--show-current'], mainRepo);
     if (cur) return cur;
   } catch {}
   return 'master';
@@ -116,7 +131,7 @@ function resolveBaseBranch(mainRepo, explicitBase, configuredMain) {
 async function main() {
   let mainRepo;
   try {
-    run('git rev-parse --git-dir');
+    runGit(['rev-parse', '--git-dir']);
     mainRepo = findMainRepo(process.cwd());
   } catch {
     fail('不在 git 仓库内');
@@ -150,10 +165,15 @@ async function main() {
   console.log(`  分支: ${branch} (基于 ${baseBranch})`);
   console.log('');
 
-  try {
-    execSync(`git worktree add "${worktreePath}" -b "${branch}" "${baseBranch}"`, { cwd: mainRepo, stdio: 'inherit' });
-  } catch {
-    fail('git worktree add 失败');
+  const addRes = spawnSync('git', ['worktree', 'add', '-b', branch, '--', worktreePath, baseBranch], {
+    cwd: mainRepo,
+    encoding: 'utf-8',
+  });
+  if (addRes.stdout) process.stdout.write(addRes.stdout);
+  if (addRes.status !== 0) {
+    const errText = (addRes.stderr || addRes.error?.message || '').trim();
+    const errPreview = errText ? `\n  ${errText.split('\n').slice(0, 3).join('\n  ')}` : '';
+    fail(`git worktree add 失败${errPreview}`);
   }
 
   // Node 依赖装配：有 package.json 且存在 lockfile/dependencies 时按项目实际包管理器安装

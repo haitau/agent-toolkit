@@ -7,17 +7,28 @@
 //   → 2. 逐支合并（冲突走 A+B 无损叠加 SOP）→ 3. 可选合并门禁（WORKTREE_SYNC_SMOKE）
 //   → 4/5. Push Gate（默认不推，WORKTREE_SYNC_PUSH=true 显式授权）→ 6. 基线反推各子槽位（失败汇总非零退出）
 //
-import { execSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { loadAgentsConfig } from './agents-config.js';
 import { findMainRepo, listWorktrees, isDirectRun } from './agents-core.js';
 
-function run(cmd, options = {}) {
+function runGit(argv, options = {}) {
+  const { ignoreError, ...execOpts } = options;
   try {
-    return execSync(cmd, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], ...options }).trim();
+    return execFileSync('git', argv, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...execOpts,
+    }).trim();
   } catch (err) {
-    if (options.ignoreError) return null;
-    throw new Error(`Command failed: ${cmd}\nError: ${err.stderr || err.message}`);
+    if (ignoreError) return null;
+    throw new Error(`Command failed: git ${argv.join(' ')}\nError: ${err.stderr || err.message}`);
+  }
+}
+
+function assertSafeRef(ref, label = 'branch') {
+  if (typeof ref !== 'string' || ref.length === 0 || ref.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(ref)) {
+    throw new Error(`非法的 ${label} 引用名: ${JSON.stringify(ref)}`);
   }
 }
 
@@ -31,14 +42,15 @@ export async function main(cwd = process.cwd()) {
   log('开始检查 Worktree 并发工作区合并与同步...');
 
   // 0. 确认在主分支工作区运行
-  const currentBranch = run('git branch --show-current', { cwd });
+  const currentBranch = runGit(['branch', '--show-current'], { cwd });
   const mainBranch = process.env.MAIN_BRANCH || wtCfg.mainBranch || 'master';
+  assertSafeRef(mainBranch, 'mainBranch');
   if (currentBranch !== mainBranch) {
     throw new Error(`必须在主分支 [${mainBranch}] 工作区运行，当前分支: ${currentBranch || '(detached)'}`);
   }
 
   // 0.4 stash 残留提醒
-  const stashList = run('git stash list', { cwd, ignoreError: true }) || '';
+  const stashList = runGit(['stash', 'list'], { cwd, ignoreError: true }) || '';
   const stashLines = stashList.split('\n').filter(Boolean);
   if (stashLines.length > 0) {
     log(`⚠ 检测到 ${stashLines.length} 条 stash 残留（内容未丢失，但可能已过期）：`);
@@ -47,29 +59,29 @@ export async function main(cwd = process.cwd()) {
   }
 
   // 0.5 确认主工作区干净（仅按配置自动收纳受控配置文件）
-  const dirty = run('git status --porcelain', { cwd });
+  const dirty = runGit(['status', '--porcelain'], { cwd });
   if (dirty && dirty.trim().length > 0) {
     log('⚠️ 主工作区有未提交改动，尝试自动收纳...');
-    const collectSpec = (wtCfg.collectPaths || []).map((p) => `"${p}"`).join(' ');
-    const agentJsons = collectSpec
-      ? run(`git ls-files ${collectSpec}`, { cwd })
+    const collectPaths = (wtCfg.collectPaths || []).filter((p) => typeof p === 'string' && p.length > 0);
+    const agentJsons = collectPaths.length > 0
+      ? runGit(['ls-files', '--', ...collectPaths], { cwd })
           .split('\n')
           .filter(Boolean)
           .filter((f) => f.endsWith(wtCfg.collectSuffix || '.json'))
       : [];
     for (const f of agentJsons) {
-      const fDirty = run(`git status --porcelain -- "${f}"`, { cwd, ignoreError: true });
+      const fDirty = runGit(['status', '--porcelain', '--', f], { cwd, ignoreError: true });
       if (fDirty && fDirty.trim().length > 0) {
         try {
-          run(`git add "${f}"`, { cwd });
-          run(`git commit -m "chore: 同步 ${f} (sync 自动收纳)" --only "${f}"`, { cwd });
+          runGit(['add', '--', f], { cwd });
+          runGit(['commit', '-m', `chore: 同步 ${f} (sync 自动收纳)`, '--only', '--', f], { cwd });
           log(`✓ 已自动收纳 ${f}`);
         } catch (e) {
           log(`⚠ 自动收纳 ${f} 失败：${e.message}`);
         }
       }
     }
-    const stillDirty = run('git status --porcelain', { cwd });
+    const stillDirty = runGit(['status', '--porcelain'], { cwd });
     if (stillDirty && stillDirty.trim().length > 0) {
       throw new Error(`主工作区仍有未提交改动（非受控配置文件），请先 commit 或 stash：\n${stillDirty}`);
     }
@@ -101,17 +113,18 @@ export async function main(cwd = process.cwd()) {
 
   // 2. 遍历各子 Worktree 并合并新 commit 到主分支
   for (const wt of childWorktrees) {
-    const aheadLog = run(`git log ${mainBranch}..${wt.branch} --oneline`, { cwd, ignoreError: true });
+    assertSafeRef(wt.branch, 'worktree branch');
+    const aheadLog = runGit(['log', `${mainBranch}..${wt.branch}`, '--oneline'], { cwd, ignoreError: true });
     if (aheadLog && aheadLog.length > 0) {
       log(`分支 [${wt.branch}] 有新提交，正在合并到 [${mainBranch}]...`);
       try {
-        run(`git merge ${wt.branch} --no-edit`, { cwd });
+        runGit(['merge', '--no-edit', wt.branch], { cwd });
         log(`✓ 成功合并分支 [${wt.branch}]`);
         mergedCount++;
       } catch (err) {
         let realConflict = false;
         try {
-          const unmerged = execSync('git ls-files -u', { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+          const unmerged = runGit(['ls-files', '-u'], { cwd, ignoreError: true }) || '';
           realConflict = unmerged.length > 0;
         } catch {}
         if (realConflict) {
@@ -135,16 +148,16 @@ export async function main(cwd = process.cwd()) {
     }
   }
 
-  // 3. 合并后门禁（可选 WORKTREE_SYNC_SMOKE="<cmd>"）
+  // 3. 合并后门禁（可选 WORKTREE_SYNC_SMOKE="<cmd>"，由用户显式传入可信命令）
   if (mergedCount > 0) {
     const smokeCmd = process.env.WORKTREE_SYNC_SMOKE;
     if (smokeCmd) {
       log(`正在执行合并门禁: ${smokeCmd}...`);
-      try {
-        run(smokeCmd, { cwd });
+      const smokeRes = spawnSync(smokeCmd, { cwd, encoding: 'utf-8', shell: true });
+      if (smokeRes.status === 0) {
         log('✓ 门禁通过');
-      } catch (err) {
-        log(`❌ 门禁失败！错误: ${err.message}`);
+      } else {
+        log(`❌ 门禁失败！错误: ${(smokeRes.stderr || smokeRes.stdout || smokeRes.error?.message || '').trim()}`);
         process.exit(1);
       }
     } else {
@@ -153,20 +166,20 @@ export async function main(cwd = process.cwd()) {
   }
 
   // 4. 同步远端
-  const hasOrigin = Boolean(run('git remote get-url origin', { cwd, ignoreError: true }));
+  const hasOrigin = Boolean(runGit(['remote', 'get-url', 'origin'], { cwd, ignoreError: true }));
   if (!hasOrigin) {
     log('ℹ 未配置 origin 远端，跳过远端同步');
   } else {
     log(`正在同步远端 origin/${mainBranch}...`);
-    const fetchRes = run('git fetch origin', { cwd, ignoreError: true });
+    const fetchRes = runGit(['fetch', 'origin'], { cwd, ignoreError: true });
     const fetchFailed = fetchRes === null;
     if (fetchFailed) {
       log(`⚠ git fetch origin 失败，以下领先/落后计数基于本地缓存，可能已过期`);
     }
 
-    const unpushed = run(`git log origin/${mainBranch}..HEAD --oneline`, { cwd, ignoreError: true });
+    const unpushed = runGit(['log', `origin/${mainBranch}..HEAD`, '--oneline'], { cwd, ignoreError: true });
     const unpushedCount = unpushed ? unpushed.split('\n').filter(Boolean).length : 0;
-    const behind = run(`git log HEAD..origin/${mainBranch} --oneline`, { cwd, ignoreError: true });
+    const behind = runGit(['log', `HEAD..origin/${mainBranch}`, '--oneline'], { cwd, ignoreError: true });
     const behindCount = behind ? behind.split('\n').filter(Boolean).length : 0;
 
     // 5. Push Gate（默认不自动 push）
@@ -176,9 +189,9 @@ export async function main(cwd = process.cwd()) {
         if (behindCount > 0) {
           log(`远端领先 ${behindCount} 个提交，以保留合并结构方式同步: git rebase --rebase-merges origin/${mainBranch}...`);
           try {
-            run(`git rebase --rebase-merges origin/${mainBranch}`, { cwd });
+            runGit(['rebase', '--rebase-merges', `origin/${mainBranch}`], { cwd });
           } catch (err) {
-            const midRebase = run('git rev-parse -q --verify REBASE_HEAD', { cwd, ignoreError: true });
+            const midRebase = runGit(['rev-parse', '-q', '--verify', 'REBASE_HEAD'], { cwd, ignoreError: true });
             if (midRebase !== null) {
               log(`❌ 主分支 [${mainBranch}] rebase origin/${mainBranch} 冲突并停在中间态：`);
               log(`   1. 在主工作区解决冲突后执行 git rebase --continue && git push origin ${mainBranch}`);
@@ -191,7 +204,7 @@ export async function main(cwd = process.cwd()) {
           }
         }
         log(`正在推送最新 [${mainBranch}] 到远端...`);
-        run(`git push origin ${mainBranch}`, { cwd });
+        runGit(['push', 'origin', mainBranch], { cwd });
         log(`✓ 成功推送到远端 ${mainBranch}！`);
       } else {
         log(`📋 主分支有 ${unpushedCount} 个提交待推送（本轮合并 ${mergedCount} 个，远端领先 ${behindCount} 个）。推送需显式授权：`);
@@ -209,12 +222,12 @@ export async function main(cwd = process.cwd()) {
   const rebaseFailures = [];
   for (const wt of childWorktrees) {
     const name = path.basename(wt.path);
-    const ok = run(`git -C "${wt.path}" rebase ${mainBranch}`, { ignoreError: true });
+    const ok = runGit(['-C', wt.path, 'rebase', mainBranch], { ignoreError: true });
     if (ok !== null) {
       log(`✓ 已更新工作区 [${name}] 的基线到最新 ${mainBranch}`);
       continue;
     }
-    const midRebase = run(`git -C "${wt.path}" rev-parse -q --verify REBASE_HEAD`, { ignoreError: true });
+    const midRebase = runGit(['-C', wt.path, 'rev-parse', '-q', '--verify', 'REBASE_HEAD'], { ignoreError: true });
     if (midRebase !== null) {
       const msg = `工作区 [${name}] rebase 冲突并停在中间态：进入 ${wt.path} 解决后 git rebase --continue，或 git rebase --abort`;
       log(`✗ ${msg}`);

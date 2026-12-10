@@ -155,8 +155,13 @@ function cleanupStaleLinks(wtPath) {
       const rulesSrc = path.join(wtPath, '.agents', 'rules');
       const skillsSrc = path.join(wtPath, '.agents', 'skills');
       if (resolved === rulesSrc || resolved === skillsSrc) {
+        const relPath = `${agent}/${e.name}`;
+        if (isGitTracked(wtPath, relPath)) {
+          log(`  ⚠ 跳过受 Git 追踪的链接 ${relPath}（如需清理请先执行 git rm）`);
+          continue;
+        }
         fs.rmSync(p, { recursive: true, force: true });
-        log(`  ↧ 清理冗余链接 ${agent}/${e.name}（原生读 .agents/ 或死配置）`);
+        log(`  ↧ 清理冗余链接 ${relPath}（原生读 .agents/ 或死配置）`);
       }
     }
   }
@@ -463,8 +468,8 @@ export function renderCodeBuddyModels(subs, catalogMeta = null) {
     const url = sub.cbUrl || sub.baseURL.replace(/\/$/, '') + (sub.cbUrlSuffix ?? sub.urlSuffix);
     for (const m of sub.models) {
       const modelId = idCount.get(m.id) > 1 ? `${m.id}@${sub.name}` : m.id;
-      // 优先从 catalog 读取能力声明，缺失时降级为 false
-      const supportsImages = catalogMeta?.capability?.[m.id]?.supportsVision ?? false;
+      // 优先从 catalog 读取能力声明，其次读 modelLimits 中的 supportsVision，缺失时降级为 false
+      const supportsImages = Boolean(catalogMeta?.capability?.[m.id]?.supportsVision ?? m.limit?.supportsVision ?? false);
       entries.push(
         `    {\n` +
         `      "id": ${JSON.stringify(modelId)},\n` +
@@ -542,10 +547,21 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
       ? `${primary.providerName}/${primary.slotsBase.haiku}`
       : DEFAULT_OPENCODE_MODEL;
 
-  // 若 MCP 同步因缺密钥跳过且既有 opencode.jsonc 存在，保护既有文件不写入空 MCP 段
+  // 若 MCP 同步因缺密钥跳过且既有 opencode.jsonc 存在：提取既有 MCP 段并继续刷新模型与其余字段，避免冻结
+  let preservedMcp = undefined;
+  let preserveExistingMcp = false;
   if (mcpResult.skipped && fs.existsSync(targetPath)) {
-    log(`  ⚠ OpenCode 配置 opencode.jsonc 保留既有 MCP 段（因 MCP 缺密钥跳过覆写）`);
-    return;
+    try {
+      const existingDoc = JSON.parse(stripJsoncComments(fs.readFileSync(targetPath, 'utf-8')));
+      if (!existingDoc || typeof existingDoc !== 'object' || Array.isArray(existingDoc)) {
+        throw new Error('根节点非 JSON 对象');
+      }
+      preservedMcp = existingDoc.mcp;
+      preserveExistingMcp = true;
+    } catch (err) {
+      log(`  ⚠ OpenCode 配置 opencode.jsonc 解析失败且 MCP 缺密钥，已整体保留（模型与 MCP 均未刷新）: ${err.message}`);
+      return;
+    }
   }
 
   const useGlobalPool = isGlobalModelPoolActive() && cfg.projectModelPool !== true;
@@ -561,20 +577,31 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
   for (const [k, v] of Object.entries(vars)) rendered = rendered.replaceAll(k, v);
   rendered = applySlotKeyPlaceholders(rendered, subs, slotKey);
 
-  if (useGlobalPool) {
+  if (useGlobalPool || preserveExistingMcp) {
     const doc = JSON.parse(stripJsoncComments(rendered));
-    delete doc.providers;
-    delete doc.agents;
-    if (cfg.opencodeModel) {
-      doc.model = cfg.opencodeModel;
-    } else {
-      delete doc.model;
+    if (useGlobalPool) {
+      delete doc.providers;
+      delete doc.agents;
+      if (cfg.opencodeModel) {
+        doc.model = cfg.opencodeModel;
+      } else {
+        delete doc.model;
+      }
     }
-    const header =
-      '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n';
+    if (preserveExistingMcp) {
+      if (preservedMcp !== undefined) doc.mcp = preservedMcp;
+      else delete doc.mcp;
+    }
+    const header = useGlobalPool
+      ? '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n'
+      : '// 本文件由 agents:sync 生成（因 MCP 缺密钥已保留既有 MCP 段，模型与其余配置已刷新）\n';
     assertUntrackedOutput(wt.path, 'opencode.jsonc');
     writeIfChangedAtomic(targetPath, `${header}${JSON.stringify(doc, null, 2)}\n`);
-    log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（全局模型池继承，仅维护项目级 instructions/mcp/permissions）');
+    if (preserveExistingMcp) {
+      log(`  ✓ OpenCode 配置 opencode.jsonc 已刷新模型与其余字段（因 MCP 缺密钥，已保留既有 MCP 段）`);
+    } else {
+      log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（全局模型池继承，仅维护项目级 instructions/mcp/permissions）');
+    }
     return;
   }
 

@@ -136,6 +136,35 @@ async function main() {
     : path.join(top, '.agents', 'skills', SKILL_NAME);
 
   log(`安装 skill → ${skillDir}`);
+  const modifiedFiles = [];
+  for (const [rel, content] of Object.entries(files)) {
+    const dest = path.join(skillDir, rel);
+    if (fs.existsSync(dest)) {
+      try {
+        if (fs.readFileSync(dest, 'utf-8') !== content) {
+          modifiedFiles.push({ rel, dest });
+        }
+      } catch {
+        modifiedFiles.push({ rel, dest });
+      }
+    }
+  }
+  if (modifiedFiles.length > 0) {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').replace(/\..+/, '') + '-' + String(Date.now() % 1000).padStart(3, '0');
+    let backupDir = path.join(path.dirname(skillDir), `.${SKILL_NAME}.bak.${stamp}`);
+    let seq = 1;
+    while (fs.existsSync(backupDir)) {
+      backupDir = path.join(path.dirname(skillDir), `.${SKILL_NAME}.bak.${stamp}-${seq++}`);
+    }
+    for (const { rel, dest } of modifiedFiles) {
+      const bakDest = path.join(backupDir, rel);
+      fs.mkdirSync(path.dirname(bakDest), { recursive: true });
+      fs.copyFileSync(dest, bakDest);
+    }
+    const preview = modifiedFiles.slice(0, 5).map((m) => m.rel).join(', ');
+    const more = modifiedFiles.length > 5 ? ` 等共 ${modifiedFiles.length} 个文件` : '';
+    log(`  ⚠ 检测到 ${SKILL_NAME} 存在本地改动（${preview}${more}），覆盖前已备份至 ${backupDir}`);
+  }
   for (const [rel, content] of Object.entries(files)) {
     const dest = path.join(skillDir, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });

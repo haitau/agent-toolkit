@@ -66,8 +66,46 @@ export const AGENTS_REGISTRY = {
 };
 
 // ============ 2. 项目级 MCP 档位注册表 ============
+const VALID_MCP_TYPES = new Set(['stdio', 'http', 'sse']);
+
 function interpolate(tpl, vars) {
   return String(tpl).replace(/\$\{(\w+)\}/g, (m, k) => (vars[k] !== undefined ? vars[k] : m));
+}
+
+function collectUnresolvedVars(val, out = new Set()) {
+  if (typeof val === 'string') {
+    for (const m of val.matchAll(/\$\{(\w+)\}/g)) out.add(m[1]);
+  } else if (Array.isArray(val)) {
+    for (const item of val) collectUnresolvedVars(item, out);
+  } else if (val && typeof val === 'object') {
+    for (const v of Object.values(val)) collectUnresolvedVars(v, out);
+  }
+  return out;
+}
+
+function assertNoUnresolvedVars(cfg, profileName, serverName) {
+  const unresolved = Array.from(collectUnresolvedVars(cfg));
+  if (unresolved.length > 0) {
+    throw new Error(
+      `MCP 档位 [${profileName}] 服务 [${serverName}] 存在未解析变量: ${unresolved.map((v) => `\${${v}}`).join(', ')}`,
+    );
+  }
+}
+
+export function validateMcpProfilesConfig(mcpCfg = {}) {
+  const issues = [];
+  for (const [profileName, servers] of Object.entries(mcpCfg.profiles || {})) {
+    const declared = new Set(mcpCfg.requiredKeys?.[profileName] || []);
+    for (const [serverName, def] of Object.entries(servers || {})) {
+      if (!def || typeof def !== 'object') continue;
+      for (const v of collectUnresolvedVars(def)) {
+        if (mcpCfg[v] === undefined && !declared.has(v)) {
+          issues.push({ profile: profileName, server: serverName, variable: v });
+        }
+      }
+    }
+  }
+  return issues;
 }
 
 export function buildProfilesFromConfig(mcpCfg = {}) {
@@ -75,12 +113,34 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
   for (const [profileName, servers] of Object.entries(mcpCfg.profiles || {})) {
     const factories = {};
     for (const [serverName, def] of Object.entries(servers || {})) {
+      if (!def || typeof def !== 'object' || Array.isArray(def)) {
+        throw new Error(`MCP 档位 [${profileName}] 服务 [${serverName}] 定义必须为对象`);
+      }
+      if (!VALID_MCP_TYPES.has(def.type)) {
+        throw new Error(
+          `MCP 档位 [${profileName}] 服务 [${serverName}] 的 type 无效: ${JSON.stringify(def.type)}（仅支持 stdio / http / sse）`,
+        );
+      }
+      if (def.type === 'stdio') {
+        const validCmd =
+          (typeof def.command === 'string' && def.command.trim().length > 0) ||
+          (Array.isArray(def.command) && def.command.length > 0 && def.command.every((x) => typeof x === 'string' && x.length > 0));
+        if (!validCmd) {
+          throw new Error(`MCP 档位 [${profileName}] 服务 [${serverName}] 缺少必填字段 command`);
+        }
+      } else {
+        if (typeof def.url !== 'string' || def.url.trim().length === 0) {
+          throw new Error(`MCP 档位 [${profileName}] 服务 [${serverName}] 缺少必填字段 url`);
+        }
+      }
       factories[serverName] = (keys = {}) => {
         const vars = { ...mcpCfg, ...keys };
         if (def.type === 'stdio') {
           const cfg = {
             type: 'stdio',
-            command: def.command,
+            command: Array.isArray(def.command)
+              ? def.command.map((a) => interpolate(a, vars))
+              : interpolate(def.command, vars),
             args: (def.args || []).map((a) => interpolate(a, vars)),
           };
           if (def.env) {
@@ -88,10 +148,12 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
               Object.entries(def.env).map(([k, v]) => [k, interpolate(v, vars)]),
             );
           }
+          assertNoUnresolvedVars(cfg, profileName, serverName);
           return cfg;
         }
         const cfg = { type: 'http', url: interpolate(def.url, vars) };
         if (def.token) cfg.headers = { Authorization: `Bearer ${interpolate(def.token, vars)}` };
+        assertNoUnresolvedVars(cfg, profileName, serverName);
         return cfg;
       };
     }
@@ -226,24 +288,70 @@ export function formatTomlKey(key) {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(String(key));
 }
 
+function isTomlPrimitive(v) {
+  return typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean';
+}
+
+function normalizeCodexServerConfig(name, cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    throw new Error(`Codex MCP [${name}] 配置必须为对象`);
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(cfg)) {
+    if (k === 'type' || v === undefined) continue;
+    if (k === 'command' && Array.isArray(v)) {
+      if (v.length === 0 || typeof v[0] !== 'string' || !v[0]) {
+        throw new Error(`Codex MCP [${name}] command 数组不能为空且首项须为字符串`);
+      }
+      out.command = v[0];
+      const rest = v.slice(1);
+      out.args = [...rest, ...(Array.isArray(cfg.args) ? cfg.args : [])];
+      continue;
+    }
+    if (k === 'args' && Array.isArray(cfg.command)) continue;
+    if (k === 'environment') {
+      if (cfg.env === undefined) out.env = v;
+      continue;
+    }
+    if (k === 'serverUrl') {
+      if (cfg.url === undefined) out.url = v;
+      continue;
+    }
+    // Claude .mcp.json 的 headers 键对应 Codex 原生 http_headers
+    const mappedKey = k === 'headers' ? 'http_headers' : k;
+    out[mappedKey] = v;
+  }
+  return out;
+}
+
 export function renderCodexMcpToml(allServers) {
   if (!allServers || Object.keys(allServers).length === 0) return '';
   const lines = [];
-  for (const [name, cfg] of Object.entries(allServers)) {
+  for (const [name, rawCfg] of Object.entries(allServers)) {
+    const cfg = normalizeCodexServerConfig(name, rawCfg);
     lines.push(`[mcp_servers.${formatTomlKey(name)}]`);
     for (const [k, v] of Object.entries(cfg)) {
-      if (k === 'type') continue;
-      // Claude .mcp.json 的 headers 键对应 Codex 原生 http_headers
-      const tomlKey = formatTomlKey(k === 'headers' ? 'http_headers' : k);
+      const tomlKey = formatTomlKey(k);
       if (Array.isArray(v)) {
+        if (!v.every((x) => isTomlPrimitive(x))) {
+          throw new Error(`Codex MCP [${name}] 字段 [${k}] 包含不支持的嵌套对象数组，无法序列化为合法 TOML`);
+        }
         lines.push(`${tomlKey} = [${v.map((x) => JSON.stringify(x)).join(', ')}]`);
       } else if (typeof v === 'object' && v !== null) {
-        const inner = Object.entries(v)
+        const entries = Object.entries(v);
+        for (const [ik, iv] of entries) {
+          if (!isTomlPrimitive(iv)) {
+            throw new Error(`Codex MCP [${name}] 字段 [${k}.${ik}] 包含不支持的嵌套结构，无法序列化为合法 TOML`);
+          }
+        }
+        const inner = entries
           .map(([ik, iv]) => `${formatTomlKey(ik)} = ${JSON.stringify(iv)}`)
           .join(', ');
         lines.push(`${tomlKey} = { ${inner} }`);
-      } else {
+      } else if (isTomlPrimitive(v)) {
         lines.push(`${tomlKey} = ${JSON.stringify(v)}`);
+      } else {
+        throw new Error(`Codex MCP [${name}] 字段 [${k}] 的值类型不支持序列化为 TOML`);
       }
     }
     lines.push('');

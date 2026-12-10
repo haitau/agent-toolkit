@@ -27,10 +27,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadAgentsConfig } from './agents-config.js';
+import { writeFileAtomic, isDirectRun } from './agents-core.js';
 
 // 仓库根解析：从脚本位置逐级向上（≤5 层）找 .git 或 agents.config.json，失败回落 cwd。
 // 兼容两种布局：本仓 scripts/（根=上一级）与 agent-toolkit 下游 scripts/agent/（根=上两级）。
@@ -66,17 +68,33 @@ const targetName = (() => {
 })();
 const ALL = args.includes('--all');
 
-if (!MODE) {
-  console.error(`用法: pnpm skills:check | pnpm skills:update [name|--all] [--yes] | node ${SCRIPT_REL} --list | node ${SCRIPT_REL} --init`);
-  process.exit(1);
-}
-
 // ---------- 基础工具 ----------
+
+export const escapeRegExp = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const sh = (cmd, argv, opts = {}) => {
   const r = spawnSync(cmd, argv, { encoding: 'utf-8', timeout: 30_000, ...opts });
-  return { ok: r.status === 0, out: (r.stdout || '') + (r.stderr || ''), stdout: r.stdout || '' };
+  const combined = (r.stdout || '') + (r.stderr || '');
+  return {
+    ok: r.status === 0,
+    status: r.status,
+    error: r.error || null,
+    out: combined || (r.error ? r.error.message : ''),
+    stdout: r.stdout || '',
+  };
 };
+
+export function checkRequiredTools(mode) {
+  const needed = mode === 'update' ? ['git', 'diff', 'tar', 'rsync'] : mode === 'check' ? ['git', 'diff', 'tar'] : [];
+  const missing = [];
+  for (const bin of needed) {
+    const r = spawnSync(bin, ['--version'], { stdio: 'ignore' });
+    if (r.error && r.error.code === 'ENOENT') missing.push(bin);
+  }
+  if (missing.length > 0) {
+    throw new Error(`缺少必需外部工具: ${missing.join(', ')}（Windows 用户请在 Git Bash 或 WSL 环境下运行）`);
+  }
+}
 
 // git 网络操作：TUN 代理对 github.com:443 偶发 TLS 重置（SSL_ERROR_SYSCALL），重试 + 退避
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -140,28 +158,42 @@ function coldStartNotice() {
   console.log('-'.repeat(70));
 }
 
-if (!REGISTRY_EXISTS && MODE !== 'init') {
-  coldStartNotice();
-  process.exit(MODE === 'update' ? 1 : 0);
+function loadRegistry() {
+  if (!REGISTRY_EXISTS) return { version: 1, skills: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(REGISTRY_PATH, 'utf-8'));
+  } catch (err) {
+    throw new Error(`技能注册表解析失败 (${REGISTRY_PATH}): ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`技能注册表根节点必须为 JSON 对象 (${REGISTRY_PATH})`);
+  }
+  return parsed;
 }
 
-const registry = REGISTRY_EXISTS ? JSON.parse(fs.readFileSync(REGISTRY_PATH, 'utf-8')) : { version: 1, skills: [] };
-const SKILLS = registry.skills || [];
-// 可空字段入口归一化（省略与 '' 语义等价）：一次处理，杜绝下游各渠道模板里内插出字符串 undefined
-// （实测：省略 tag_prefix 的条目报「上游 undefinedv1.13.0」；.replace 直接崩）
-for (const e of SKILLS) {
-  if (e.tag_prefix === undefined) e.tag_prefix = '';
-  if (e.source_subdir === undefined) e.source_subdir = '';
-  if (e.installed_ref === undefined) e.installed_ref = null;
-}
+let registry = { version: 1, skills: [] };
+let SKILLS = [];
 let registryDirty = false;
+
+function initRegistry() {
+  registry = loadRegistry();
+  SKILLS = registry.skills || [];
+  // 可空字段入口归一化（省略与 '' 语义等价）：一次处理，杜绝下游各渠道模板里内插出字符串 undefined
+  // （实测：省略 tag_prefix 的条目报「上游 undefinedv1.13.0」；.replace 直接崩）
+  for (const e of SKILLS) {
+    if (e.tag_prefix === undefined) e.tag_prefix = '';
+    if (e.source_subdir === undefined) e.source_subdir = '';
+    if (e.installed_ref === undefined) e.installed_ref = null;
+  }
+}
 
 function saveRegistry() {
   if (!registryDirty) return;
   registry.updated_at = new Date().toISOString().slice(0, 10);
-  fs.writeFileSync(REGISTRY_PATH, JSON.stringify(registry, null, 2) + '\n');
+  writeFileAtomic(REGISTRY_PATH, JSON.stringify(registry, null, 2) + '\n');
   registryDirty = false;
-  console.log('   📝 注册表已回写 scripts/skills-sources.json');
+  console.log(`   📝 注册表已回写 ${REGISTRY_REL}`);
 }
 
 // ---------- 渠道检查 ----------
@@ -169,21 +201,38 @@ function saveRegistry() {
 // 导出某 ref 的目录树快照到临时目录——漂移必须对照「安装基线」，不能对照工作树 HEAD，
 // 否则「本地落后上游」会被误报成「本地被定制」（operator 无法分辨该升哪条、升了会不会丢定制）。
 // 返回 { root, dir }：root 用于整体清理，dir 为 source_subdir 对应的比较根。
-function exportRef(clone, ref, subdir) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-ref-'));
-  const spec = subdir || '.';
-  const cmd = `git -C ${JSON.stringify(clone)} archive ${JSON.stringify(ref)} -- ${JSON.stringify(spec)} | tar -x -C ${JSON.stringify(tmp)}`;
-  const r = sh('bash', ['-c', cmd], { timeout: 120_000 });
-  if (!r.ok) {
-    fs.rmSync(tmp, { recursive: true, force: true });
+export function exportRef(clone, ref, subdir) {
+  if (typeof ref !== 'string' || !ref || ref.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(ref)) {
     return null;
   }
-  return { root: tmp, dir: path.join(tmp, subdir || '') };
+  if (subdir !== undefined && subdir !== null && subdir !== '') {
+    if (typeof subdir !== 'string' || subdir.startsWith('-') || /[\x00-\x1f\x7f]/.test(subdir)) {
+      return null;
+    }
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-ref-'));
+  const tmpTar = path.join(os.tmpdir(), `skill-ref-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tar`);
+  const spec = subdir || '.';
+  try {
+    const arch = sh('git', ['-C', clone, 'archive', '--format=tar', '--output', tmpTar, ref, '--', spec], { timeout: 120_000 });
+    if (!arch.ok) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      return null;
+    }
+    const ext = sh('tar', ['-xf', tmpTar, '-C', tmp], { timeout: 120_000 });
+    if (!ext.ok) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      return null;
+    }
+    return { root: tmp, dir: path.join(tmp, subdir || '') };
+  } finally {
+    try { fs.rmSync(tmpTar, { force: true }); } catch {}
+  }
 }
 
 // 逐项 diff：include 白名单条目只比较白名单内的路径（否则本地未安装的上游杂物会被算成漂移）。
 // 未配置 include 时整体比较（items = ['']）。
-function diffAgainst(localDir, cmpDir, items, excludes = []) {
+export function diffAgainst(localDir, cmpDir, items, excludes = []) {
   const list = items && items.length ? items : [''];
   const lines = [];
   // exclude 中不含通配符的纯目录名（如 agents/node_modules）转成 diff -x，与 update 侧 rsync exclude 同语义；
@@ -197,6 +246,9 @@ function diffAgainst(localDir, cmpDir, items, excludes = []) {
       continue;
     }
     const d = sh('diff', ['-rq', ...xArgs, l, c, '-x', '.git', '-x', '.DS_Store', '-x', '__pycache__'], { timeout: 60_000 });
+    if (d.error || d.status === null || d.status > 1) {
+      throw new Error(`diff 执行失败: ${d.error?.message || d.out.trim() || `exit ${d.status}`}`);
+    }
     if (d.out.trim()) lines.push(...d.out.trim().split('\n').filter(Boolean));
   }
   return lines;
@@ -212,7 +264,11 @@ async function checkRepoCopy(entry) {
   if (!fs.existsSync(src)) {
     return { status: 'WARN', msg: `clone 内源目录不存在: ${entry.source_subdir}` };
   }
-  await shRetry('git', ['-C', clone, 'fetch', 'origin', '--prune', '--quiet'], { timeout: 60_000 });
+  const fetchRes = await shRetry('git', ['-C', clone, 'fetch', 'origin', '--prune', '--quiet'], { timeout: 60_000 }, 2);
+  if (!fetchRes.ok) {
+    const reason = (fetchRes.out || '').trim().split('\n')[0] || '网络或权限错误';
+    return { status: 'WARN', msg: `无法确认上游（git fetch 失败: ${reason}）`, hasNew: false };
+  }
   const head = sh('git', ['-C', clone, 'rev-parse', '--short', 'HEAD']).stdout.trim();
   const headDate = sh('git', ['-C', clone, 'log', '-1', '--format=%cs']).stdout.trim();
 
@@ -328,7 +384,7 @@ async function checkNpm(entry) {
 
 function checkUvTool(entry, latest) {
   const installed = sh('uv', ['tool', 'list']);
-  const m = new RegExp(`^${entry.package} v(\\S+)$`, 'm').exec(installed.stdout);
+  const m = new RegExp(`^${escapeRegExp(entry.package)} v(\\S+)$`, 'm').exec(installed.stdout);
   if (!m) return { status: 'WARN', msg: 'uv tool list 未找到已装条目' };
   const cur = m[1];
   const cmp = latest ? verCmp(latest, cur) : 0;
@@ -380,18 +436,18 @@ function postUpdateReminders(entry) {
   console.log(`   ▶ 后续：pnpm agents:sync 补链 + 重启会话生效${ledger}`);
 }
 
-function bumpDocsVersion(entry, newTagNum) {
+export function bumpDocsVersion(entry, newTagNum, docsPath = DOCS_PATH) {
   // 账本回写为可选能力：未配置 docsLedgerPath（下游默认）或文件不存在 → 静默跳过，非异常
-  if (!DOCS_PATH || !fs.existsSync(DOCS_PATH)) return { ok: false, skip: true, msg: '未启用账本回写' };
+  if (!docsPath || !fs.existsSync(docsPath)) return { ok: false, skip: true, msg: '未启用账本回写' };
   // docs_version 形如 v2.15 / V3.7.1 / cli-v0.1.11 —— 只替换尾部数字段，保留前缀
   if (!entry.docs_version) return { ok: false, msg: '注册表无 docs_version，请手动更新账本来源行' };
   const oldDocs = entry.docs_version;
   const newDocs = /\d+(\.\d+)*$/.test(oldDocs) ? oldDocs.replace(/\d+(\.\d+)*$/, newTagNum) : null;
   let md;
-  try { md = fs.readFileSync(DOCS_PATH, 'utf-8'); } catch {
+  try { md = fs.readFileSync(docsPath, 'utf-8'); } catch {
     return { ok: false, msg: '账本读取失败，请手动更新版本行' };
   }
-  const secRe = new RegExp(`^### \\d+\\. ${entry.name.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}(?:[\\s(].*)?$`, 'm');
+  const secRe = new RegExp(`^### \\d+\\. ${escapeRegExp(entry.name)}(?:[ \\t(].*)?$`, 'm');
   const sec = md.match(secRe);
   if (!sec) return { ok: false, msg: `账本未找到 ${entry.name} 章节，请手动更新版本行` };
   const start = sec.index + sec[0].length;
@@ -403,7 +459,7 @@ function bumpDocsVersion(entry, newTagNum) {
   if (!newDocs) return { ok: false, msg: `docs_version 格式异常（${oldDocs}），请手动更新` };
   const replaced = section.replace(lineRe, (line) => line.includes(oldDocs) ? line.replace(oldDocs, newDocs) : line);
   if (replaced === section) return { ok: false, msg: `来源行未含旧版本 ${oldDocs}，请手动核对更新` };
-  fs.writeFileSync(DOCS_PATH, md.slice(0, start) + replaced + md.slice(end));
+  writeFileAtomic(docsPath, md.slice(0, start) + replaced + md.slice(end));
   return { ok: true, msg: `账本来源行已更新 ${oldDocs} → ${newDocs}`, newDocs };
 }
 
@@ -465,6 +521,10 @@ function rsyncIncludeItem(src, dst, item, excludes) {
 }
 
 async function updateRepoCopy(entry) {
+  if (entry.include !== undefined && (!Array.isArray(entry.include) || entry.include.length === 0)) {
+    console.log(`   ❌ ${entry.name} 配置错误：include 必须为非空数组（已中止，基线未推进）`);
+    return false;
+  }
   const res = await checkRepoCopy(entry);
   if (res.status === 'WARN' || res.status === 'ERROR') { console.log(`   ❌ ${res.msg}`); return false; }
   if (res.drift.length > 0) {
@@ -472,33 +532,54 @@ async function updateRepoCopy(entry) {
     for (const l of res.drift.slice(0, 30)) console.log(`      ${l.replace(path.join(ROOT), '.')}`);
     if (res.drift.length > 30) console.log(`      ... 其余 ${res.drift.length - 30} 处`);
   }
-  const src = path.join(expandHome(entry.clone_path), entry.source_subdir || '');
-  const dst = path.join(SKILLS_DIR, entry.name);
-  const ok = await confirm(`用 ${entry.clone_path}${entry.source_subdir ? '/' + entry.source_subdir : ''}${entry.include ? ` 按 include 白名单（${entry.include.length} 项）` : ''} 覆盖本地 ${entry.name}？`);
-  if (!ok) { console.log('   ⏭️  已跳过'); return false; }
-  const excludes = ['--exclude', '.git', '--exclude', '.DS_Store', ...(entry.exclude || []).flatMap((e) => ['--exclude', e])];
-  let r = { ok: true, out: '' };
-  if (entry.include) {
-    // 裁剪安装是白名单语义（与 github-direct 同构）：只同步登记的路径，避免把上游整仓杂物带进来
-    for (const item of entry.include) {
-      const r2 = rsyncIncludeItem(src, dst, item, entry.item_excludes ? excludesFor(entry, item) : excludes);
-      if (r2.skipped) { console.log(`   ⚠️  clone 内无 ${item}（跳过）`); continue; }
-      r = r2;
-      if (!r.ok) break;
-    }
-  } else {
-    r = sh('rsync', ['-a', '--checksum', ...excludes, src + '/', dst + '/'], { timeout: 120_000 });
+  const clone = expandHome(entry.clone_path);
+  const snap = exportRef(clone, res.head, entry.source_subdir);
+  if (!snap) {
+    console.log(`   ❌ 无法导出 HEAD@${res.head} 快照（已中止，基线未推进）`);
+    return false;
   }
-  if (!r.ok) { console.log(`   ❌ rsync 失败: ${r.out.split('\n')[0]}`); return false; }
-  entry.installed_ref = res.head;
-  registryDirty = true;
-  console.log(`   ✅ 已覆盖更新（基线回填 ${res.head}，本地多余文件保留）`);
-  reportOrphans(entry, dst, src);
-  postUpdateReminders(entry);
-  return true;
+  try {
+    const src = snap.dir;
+    const dst = path.join(SKILLS_DIR, entry.name);
+    const ok = await confirm(`用 ${entry.clone_path}@${res.head}${entry.source_subdir ? '/' + entry.source_subdir : ''}${entry.include ? ` 按 include 白名单（${entry.include.length} 项）` : ''} 覆盖本地 ${entry.name}？`);
+    if (!ok) { console.log('   ⏭️  已跳过'); return false; }
+    const excludes = ['--exclude', '.git', '--exclude', '.DS_Store', ...(entry.exclude || []).flatMap((e) => ['--exclude', e])];
+    let r = { ok: true, out: '' };
+    if (entry.include) {
+      // 裁剪安装是白名单语义（与 github-direct 同构）：只同步登记的路径，避免把上游整仓杂物带进来
+      let copiedCount = 0;
+      for (const item of entry.include) {
+        const r2 = rsyncIncludeItem(src, dst, item, entry.item_excludes ? excludesFor(entry, item) : excludes);
+        if (r2.skipped) { console.log(`   ⚠️  HEAD 快照内无 ${item}（跳过）`); continue; }
+        r = r2;
+        if (!r.ok) break;
+        copiedCount++;
+      }
+      if (r.ok && copiedCount === 0) {
+        console.log('   ❌ include 白名单内所有条目在 HEAD 快照中均不存在，未复制任何文件（基线未推进）');
+        return false;
+      }
+    } else {
+      fs.mkdirSync(dst, { recursive: true });
+      r = sh('rsync', ['-a', '--checksum', ...excludes, src + '/', dst + '/'], { timeout: 120_000 });
+    }
+    if (!r.ok) { console.log(`   ❌ rsync 失败: ${r.out.split('\n')[0]}`); return false; }
+    entry.installed_ref = res.head;
+    registryDirty = true;
+    console.log(`   ✅ 已覆盖更新（基线回填 ${res.head}，本地多余文件保留）`);
+    reportOrphans(entry, dst, src);
+    postUpdateReminders(entry);
+    return true;
+  } finally {
+    fs.rmSync(snap.root, { recursive: true, force: true });
+  }
 }
 
 async function updateGithubDirect(entry) {
+  if (entry.include !== undefined && (!Array.isArray(entry.include) || entry.include.length === 0)) {
+    console.log(`   ❌ ${entry.name} 配置错误：include 必须为非空数组（已中止，版本未推进）`);
+    return false;
+  }
   const res = await checkGithubDirect(entry);
   if (!res.hasNew) { console.log(`   ✅ 已是最新（${entry.version}）`); return false; }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-update-'));
@@ -516,14 +597,17 @@ async function updateGithubDirect(entry) {
   if (!ok) { console.log('   ⏭️  已跳过'); fs.rmSync(tmp, { recursive: true, force: true }); return false; }
   const dst = path.join(SKILLS_DIR, entry.name);
   let rsync = { ok: true, out: '' };
+  let copiedCount = 0;
   if (entry.include) {
     // 裁剪安装是白名单语义：仅同步登记的路径（exclude/item_excludes 仍生效）
     for (const item of entry.include) {
       const r = rsyncIncludeItem(src, dst, item, excludesFor(entry, item));
       if (r.skipped) { console.log(`   ⚠️ 上游无 ${item}（跳过）`); continue; }
       if (!r.ok) { rsync = r; break; }
+      copiedCount++;
     }
   } else {
+    fs.mkdirSync(dst, { recursive: true });
     rsync = sh('rsync', ['-a', '--checksum', ...(entry.exclude || []).flatMap((e) => ['--exclude', e]), src + '/', dst + '/'], { timeout: 120_000 });
   }
   // 孤儿统计必须在删除临时 clone 之前做（src 被删后无从比对）
@@ -531,6 +615,10 @@ async function updateGithubDirect(entry) {
     entry.include ? (rel) => entry.include.some((i) => rel === i || rel.startsWith(`${i.replace(/\/$/, '')}/`)) : null);
   fs.rmSync(tmp, { recursive: true, force: true });
   if (!rsync.ok) { console.log(`   ❌ rsync 失败: ${rsync.out.split('\n')[0]}`); return false; }
+  if (entry.include && copiedCount === 0) {
+    console.log('   ❌ include 白名单内所有条目在上游中均不存在，未复制任何文件（版本未推进）');
+    return false;
+  }
   entry.version = res.latest;
   registryDirty = true;
   console.log(`   ✅ 已升级到 ${res.latest}`);
@@ -646,6 +734,17 @@ const registeredNames = () => new Set(SKILLS.flatMap((e) => [e.name, ...(e.skill
 // ---------- 主流程 ----------
 
 async function main() {
+  if (!MODE) {
+    console.error(`用法: pnpm skills:check | pnpm skills:update [name|--all] [--yes] | node ${SCRIPT_REL} --list | node ${SCRIPT_REL} --init`);
+    process.exit(1);
+  }
+  if (!REGISTRY_EXISTS && MODE !== 'init') {
+    coldStartNotice();
+    process.exit(MODE === 'update' ? 1 : 0);
+  }
+  checkRequiredTools(MODE);
+  initRegistry();
+
   if (MODE === 'init') {
     const all = fs.existsSync(SKILLS_DIR)
       ? fs.readdirSync(SKILLS_DIR).filter((d) => fs.existsSync(path.join(SKILLS_DIR, d, 'SKILL.md'))) : [];
@@ -730,7 +829,7 @@ async function main() {
 
   // check 模式
   console.log('='.repeat(70));
-  console.log('🔍 外部来源技能上游检查（只读，注册表 scripts/skills-sources.json）');
+  console.log(`🔍 外部来源技能上游检查（只读，注册表 ${REGISTRY_REL}）`);
   console.log('='.repeat(70));
   const summary = { NEW: 0, DRIFT: 0, 'DRIFT+NEW': 0, OK: 0, WARN: 0, ERROR: 0, SKIP: 0 };
   const news = [], drifts = [], errors = [];
@@ -759,4 +858,6 @@ async function main() {
   if (errors.length) console.log(`[❗ 异常]: ${errors.join(', ')}`);
 }
 
-main().catch((e) => { console.error(`致命错误: ${e.message}`); process.exit(1); });
+if (isDirectRun(import.meta.url)) {
+  main().catch((e) => { console.error(`致命错误: ${e.message}`); process.exit(1); });
+}

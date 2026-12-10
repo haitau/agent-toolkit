@@ -88,6 +88,8 @@ node scripts/agent/skills-update.js --all --yes --update     # 仅升级 follow-
 
 注册表默认 `scripts/skills-sources.json`（`agents.config.json` 的 `skills.registryPath` 可改），每仓一份、内容各不相同。**注册表必须与 AI 对话生成**——渠道与升级策略是人的判断，跑 `--init` 取证后逐条确认再写入（详见 `SKILL.md` 步骤 8）。未建注册表时 `--check` 只打印启用引导，不会报错。
 
+> **Windows 前置条件**：`skills-update.js` 依赖 `git`、`diff`、`tar`（`--update` 另需 `rsync`）。Windows 用户需在 Git Bash / WSL 环境下运行，缺失依赖时会显式报错退出。
+
 ## 安全边界
 
 - `agents.config.json` 永远不含 token——密钥只进 gitignored secrets 文件与渲染产物
