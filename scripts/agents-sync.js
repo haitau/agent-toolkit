@@ -426,16 +426,22 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
   };
 }
 
-export function renderOpenCodeProviders(subs) {
+export function renderOpenCodeProviders(subs, catalogMeta = null) {
   const blocks = [];
   for (const sub of subs) {
     const models = sub.models
-      .map(
-        (m) =>
+      .map((m) => {
+        const supportsImages = Boolean(catalogMeta?.capability?.[m.id]?.supportsVision ?? m.limit?.supportsVision ?? false);
+        const visionBlock = supportsImages
+          ? `          "attachment": true,\n          "modalities": {\n            "input": ["text", "image"],\n            "output": ["text"]\n          },\n`
+          : '';
+        return (
           `        ${JSON.stringify(m.id)}: {\n` +
           `          "name": ${JSON.stringify(`${m.id} (${sub.name})`)},\n` +
-          `          "limit": {\n            "context": ${m.limit.context},\n            "output": ${m.limit.output}\n          }\n        }`,
-      )
+          visionBlock +
+          `          "limit": {\n            "context": ${m.limit.context},\n            "output": ${m.limit.output}\n          }\n        }`
+        );
+      })
       .join(',\n');
     const token = sub.keyPlaceholder ? `{{${sub.keyPlaceholder}}}` : sub.token;
     const url = sub.ocUrl || sub.baseURL.replace(/\/$/, '') + sub.urlSuffix;
