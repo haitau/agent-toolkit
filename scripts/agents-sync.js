@@ -373,12 +373,20 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
       }
     }
   }
-  // protocol 仅 OpenCode 识别：写入通用 .mcp.json 前剥离，避免污染 Claude/Antigravity 等其它客户端
+  // protocol（OpenCode 专属）与 Codex 专属 MCP 字段写入通用 .mcp.json 前剥离，避免污染 Claude/CodeBuddy 等其它客户端
+  const SHARED_MCP_STRIP_KEYS = new Set([
+    'protocol',
+    'startup_timeout_sec',
+    'tool_timeout_sec',
+    'env_vars',
+    'required',
+    'enabled',
+  ]);
   const mcpServersForShared = Object.fromEntries(
     Object.entries(mcpData.mcpServers).map(([name, cfg]) => {
-      if (!cfg || typeof cfg !== 'object' || !('protocol' in cfg)) return [name, cfg];
-      const { protocol, ...rest } = cfg;
-      return [name, rest];
+      if (!cfg || typeof cfg !== 'object') return [name, cfg];
+      const cleaned = Object.fromEntries(Object.entries(cfg).filter(([k]) => !SHARED_MCP_STRIP_KEYS.has(k)));
+      return [name, cleaned];
     }),
   );
   const mcpContent = `${JSON.stringify({ ...mcpData, mcpServers: mcpServersForShared }, null, 2)}\n`;

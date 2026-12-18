@@ -140,6 +140,12 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
       }
       factories[serverName] = (keys = {}) => {
         const vars = { ...mcpCfg, ...keys };
+        const attachCodexExtras = (cfg) => {
+          for (const extraKey of ['startup_timeout_sec', 'tool_timeout_sec', 'env_vars', 'required', 'enabled']) {
+            if (def[extraKey] !== undefined) cfg[extraKey] = def[extraKey];
+          }
+          return cfg;
+        };
         if (def.type === 'stdio') {
           const cfg = {
             type: 'stdio',
@@ -154,12 +160,14 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
             );
           }
           if (def.protocol) cfg.protocol = def.protocol;
+          attachCodexExtras(cfg);
           assertNoUnresolvedVars(cfg, profileName, serverName);
           return cfg;
         }
         const cfg = { type: 'http', url: interpolate(def.url, vars) };
         if (def.token) cfg.headers = { Authorization: `Bearer ${interpolate(def.token, vars)}` };
         if (def.protocol) cfg.protocol = def.protocol;
+        attachCodexExtras(cfg);
         assertNoUnresolvedVars(cfg, profileName, serverName);
         return cfg;
       };
