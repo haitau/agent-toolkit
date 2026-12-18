@@ -60,8 +60,8 @@ export const AGENTS_REGISTRY = {
     id: 'codex',
     name: 'Codex',
     projectDir: '.codex',
-    projectLinks: [],
-    linkStrategy: 'native',
+    projectLinks: ['skills'],
+    linkStrategy: 'symlink',
   },
 };
 
