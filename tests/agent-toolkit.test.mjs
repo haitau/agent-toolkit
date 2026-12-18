@@ -277,6 +277,26 @@ test('全渲染器快照测试：MCP / OpenCode / CodeBuddy / Codex TOML / Antig
   const ocMcp = renderOpenCodeMcp(servers);
   assert.match(ocMcp, /"docs\.search": \{[\s\S]*"type": "remote"/);
   assert.match(ocMcp, /"local tool": \{[\s\S]*"type": "local"/);
+  assert.doesNotMatch(ocMcp, /"protocol"/);
+  assert.match(
+    renderOpenCodeMcp({
+      legacy: { type: 'http', url: 'https://mcp.example.com/legacy', headers: { Authorization: 'Bearer tok-sub1' }, protocol: 'legacy' },
+    }),
+    /"protocol": "legacy"/,
+  );
+  assert.match(
+    renderOpenCodeMcp({
+      legacyLocal: { type: 'stdio', command: 'npx', args: ['-y', 'demo-mcp'], env: { API_KEY: 'tok-sub1' }, protocol: 'legacy' },
+    }),
+    /"protocol": "legacy"/,
+  );
+  // OpenCode 专属 protocol 不泄漏到 Codex TOML
+  assert.doesNotMatch(
+    renderCodexMcpToml({
+      legacy: { type: 'http', url: 'https://mcp.example.com/legacy', headers: { Authorization: 'Bearer tok-sub1' }, protocol: 'legacy' },
+    }),
+    /protocol/,
+  );
 
   const cbModels = renderCodeBuddyModels(subs);
   assert.match(cbModels, /"id": "sonnet-4"/);

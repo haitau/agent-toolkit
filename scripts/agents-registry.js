@@ -121,6 +121,11 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
           `MCP 档位 [${profileName}] 服务 [${serverName}] 的 type 无效: ${JSON.stringify(def.type)}（仅支持 stdio / http / sse）`,
         );
       }
+      if (def.protocol !== undefined && !['legacy', 'auto', '2026-07-28'].includes(def.protocol)) {
+        throw new Error(
+          `MCP 档位 [${profileName}] 服务 [${serverName}] 的 protocol 无效: ${JSON.stringify(def.protocol)}（仅支持 legacy / auto / 2026-07-28）`,
+        );
+      }
       if (def.type === 'stdio') {
         const validCmd =
           (typeof def.command === 'string' && def.command.trim().length > 0) ||
@@ -148,11 +153,13 @@ export function buildProfilesFromConfig(mcpCfg = {}) {
               Object.entries(def.env).map(([k, v]) => [k, interpolate(v, vars)]),
             );
           }
+          if (def.protocol) cfg.protocol = def.protocol;
           assertNoUnresolvedVars(cfg, profileName, serverName);
           return cfg;
         }
         const cfg = { type: 'http', url: interpolate(def.url, vars) };
         if (def.token) cfg.headers = { Authorization: `Bearer ${interpolate(def.token, vars)}` };
+        if (def.protocol) cfg.protocol = def.protocol;
         assertNoUnresolvedVars(cfg, profileName, serverName);
         return cfg;
       };
@@ -228,13 +235,14 @@ export function renderOpenCodeMcp(stateOrServers, keys, profiles = MCP_PROFILES,
       const envLines = Object.entries(envObj)
         .map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`)
         .join(',\n            ');
+      const protocolLine = cfg.protocol ? `,\n            "protocol": ${JSON.stringify(cfg.protocol)}` : '';
       blocks.push(
         `${JSON.stringify(name)}: {\n` +
         `            "type": "local",\n` +
         `            "command": [${[cmd, ...args].map((x) => JSON.stringify(x)).join(', ')}],\n` +
         `            "environment": {\n` +
         `              ${envLines}\n` +
-        `            }\n` +
+        `            }${protocolLine}\n` +
         `          }`,
       );
     } else if (cfg.type === 'http' || cfg.type === 'remote' || cfg.type === 'sse' || (!cfg.type && (cfg.url || cfg.serverUrl))) {
@@ -243,13 +251,14 @@ export function renderOpenCodeMcp(stateOrServers, keys, profiles = MCP_PROFILES,
         .map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`)
         .join(',\n            ');
       const oauthLine = cfg.headers && Object.keys(cfg.headers).length > 0 ? `,\n            "oauth": false` : '';
+      const protocolLine = cfg.protocol ? `,\n            "protocol": ${JSON.stringify(cfg.protocol)}` : '';
       blocks.push(
         `${JSON.stringify(name)}: {\n` +
         `            "type": "remote",\n` +
         `            "url": ${JSON.stringify(targetUrl)},\n` +
         `            "headers": {\n` +
         `              ${headerLines}\n` +
-        `            }${oauthLine}\n` +
+        `            }${oauthLine}${protocolLine}\n` +
         `          }`,
       );
     }
@@ -317,6 +326,8 @@ function normalizeCodexServerConfig(name, cfg) {
       if (cfg.url === undefined) out.url = v;
       continue;
     }
+    // protocol 为 OpenCode 专属字段，Codex 配置格式不识别
+    if (k === 'protocol') continue;
     // Claude .mcp.json 的 headers 键对应 Codex 原生 http_headers
     const mappedKey = k === 'headers' ? 'http_headers' : k;
     out[mappedKey] = v;

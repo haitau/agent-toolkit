@@ -373,7 +373,15 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
       }
     }
   }
-  const mcpContent = `${JSON.stringify(mcpData, null, 2)}\n`;
+  // protocol 仅 OpenCode 识别：写入通用 .mcp.json 前剥离，避免污染 Claude/Antigravity 等其它客户端
+  const mcpServersForShared = Object.fromEntries(
+    Object.entries(mcpData.mcpServers).map(([name, cfg]) => {
+      if (!cfg || typeof cfg !== 'object' || !('protocol' in cfg)) return [name, cfg];
+      const { protocol, ...rest } = cfg;
+      return [name, rest];
+    }),
+  );
+  const mcpContent = `${JSON.stringify({ ...mcpData, mcpServers: mcpServersForShared }, null, 2)}\n`;
   if (regTotal > 0 || preserved > 0 || fs.existsSync(mcpJsonPath)) {
     assertUntrackedOutput(wt.path, '.mcp.json');
     writeIfChangedAtomic(mcpJsonPath, mcpContent);
