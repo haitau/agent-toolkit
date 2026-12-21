@@ -80,7 +80,11 @@ const PROFILES = {
   private: {
     alias: ['private'],
     header: 'private 档（个人私密）：快照（含 Key）/技能/权限基线入库漫游；运行时渲染产物与软链忽略',
-    extra: [],
+    extra: [
+      // 私人仓的 agents 引擎零依赖；pnpm 可能因根 package.json 生成空 lockfile，统一不入库。
+      // 已跟踪 lockfile 的私仓（如 documents）不受影响；若未来确需入库，按仓显式覆盖。
+      'pnpm-lock.yaml',
+    ],
   },
 };
 
