@@ -13,6 +13,7 @@
 //   3. rules / skills 声明式补链（SSOT: .agents/；Claude 必管，其余 Agent 存在即接管）
 //   4. 槽位同构扩散广播：自动发现全部 Git Worktree（兼容 herdr 等工具托管），
 //      多账号池场景基于 Rendezvous Hashing 稳定分配独立 API Key，支持 --rotate 持久化轮换。
+//      私仓可通过 PROJECT_MCP_OPT_INS 注入项目级 MCP 开关；启用态持久化在 .machine-state.json，后续无参数 sync 自动保留。
 //
 import fs from 'node:fs';
 import path from 'node:path';
@@ -342,7 +343,7 @@ function buildLocalFromSnapshot(sub) {
 const MCP_FILE_LINKS = ['.trae/mcp.json'];
 const STALE_MCP_LINKS = ['.codebuddy/mcp.json', '.omp/mcp.json'];
 
-export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfile) {
+export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfile, options = {}) {
   const activeProfileName = state.profile || fallbackProfile || '';
   const activeReg = profiles[activeProfileName] || {};
   const regTotal = Object.keys(activeReg).length;
@@ -366,12 +367,27 @@ export function syncMcpConfigs(wt, state, keys, mcpCfg, profiles, fallbackProfil
     if (!prev || typeof prev !== 'object' || Array.isArray(prev)) {
       throw new Error(`项目 MCP 配置根节点必须为 JSON 对象 (${mcpJsonPath})`);
     }
+    const disabledServers = new Set(Array.isArray(options.disableServers) ? options.disableServers : []);
     for (const [name, cfg] of Object.entries(prev.mcpServers || {})) {
+      // 显式关闭的项目级 opt-in 是唯一允许从聚合文件移除对应 server 的路径；普通 sync 永久保留自定义 server。
+      if (disabledServers.has(name)) continue;
       if (!managedNames.has(name) && !(name in mcpData.mcpServers)) {
         mcpData.mcpServers[name] = cfg;
         preserved++;
       }
     }
+  }
+  // 项目级 MCP opt-in 由私仓 hook 注入；已存在的手工条目优先保留，避免覆盖用户自定义 command/args。
+  const injectedServers = options.injectedServers && typeof options.injectedServers === 'object' ? options.injectedServers : {};
+  let injectedCount = 0;
+  for (const [name, cfg] of Object.entries(injectedServers)) {
+    if (!mcpData.mcpServers[name]) {
+      mcpData.mcpServers[name] = { ...cfg };
+      injectedCount++;
+    }
+  }
+  if (injectedCount > 0) {
+    log(`  + 项目级 MCP opt-in 已注入 ${injectedCount} 个 server`);
   }
   // protocol（OpenCode 专属）与 Codex 专属 MCP 字段写入通用 .mcp.json 前剥离，避免污染 Claude/CodeBuddy 等其它客户端
   const SHARED_MCP_STRIP_KEYS = new Set([
@@ -720,6 +736,52 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
   }
 }
 
+/**
+ * Pi 项目级 MCP 独立于 settings.json；把私仓 opt-in 的 server 合并进 .pi/mcp.json。
+ * 普通 sync 不触碰未启用项；显式关闭只移除对应条目，保留其它 Pi MCP。
+ */
+export function syncPiProjectMcp(wt, { enable = [], disable = [] } = {}) {
+  const targetDir = path.join(wt.path, '.pi');
+  const targetFile = path.join(targetDir, 'mcp.json');
+  if (enable.length === 0 && disable.length === 0 && !fs.existsSync(targetFile)) {
+    return { changed: false };
+  }
+
+  let doc = {};
+  if (fs.existsSync(targetFile)) {
+    try {
+      doc = JSON.parse(fs.readFileSync(targetFile, 'utf-8'));
+    } catch (err) {
+      throw new Error(`Pi 项目级 MCP 配置解析失败 (${targetFile}): ${err.message}`);
+    }
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      throw new Error(`Pi 项目级 MCP 配置根节点必须为 JSON 对象 (${targetFile})`);
+    }
+  }
+  if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
+    doc.mcpServers = {};
+  }
+
+  const before = JSON.stringify(doc);
+  for (const name of disable) delete doc.mcpServers[name];
+  const enabledNames = [];
+  for (const entry of enable) {
+    if (!entry || !entry.name || !entry.server) continue;
+    if (!doc.mcpServers[entry.name]) {
+      doc.mcpServers[entry.name] = { ...entry.server };
+      enabledNames.push(entry.name);
+    }
+  }
+  if (before === JSON.stringify(doc)) return { changed: false };
+
+  assertUntrackedOutput(wt.path, '.pi/mcp.json');
+  fs.mkdirSync(targetDir, { recursive: true });
+  writeIfChangedAtomic(targetFile, `${JSON.stringify(doc, null, 2)}\n`);
+  if (enabledNames.length > 0) log(`  ✓ Pi 项目级 MCP 已就绪: ${enabledNames.join('/')}`);
+  if (disable.length > 0) log(`  ↧ Pi 项目级 MCP 已移除: ${disable.join('/')}`);
+  return { changed: true };
+}
+
 function syncCodeBuddyModels(wt, rootDir, subs, slotKey, cfg = {}) {
   const tplPath = path.join(rootDir, '.codebuddy', 'models.template.json');
   const targetPath = path.join(wt.path, '.codebuddy', 'models.json');
@@ -765,6 +827,28 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
   const allManagedMcpNames = new Set(Object.values(profiles).flatMap((reg) => Object.keys(reg || {})));
   const fallbackProfile = getFallbackProfile(cfg.mcp || {}, profiles);
   const mcpState = loadMcpState(rootDir, { defaultGlobalDisabled: privateHooks.DEFAULT_GLOBAL_DISABLED || [] });
+  const projectMcpOptIns = privateHooks.PROJECT_MCP_OPT_INS && typeof privateHooks.PROJECT_MCP_OPT_INS === 'object'
+    ? privateHooks.PROJECT_MCP_OPT_INS
+    : {};
+  const toggledProjectMcp = [];
+  for (const [name, def] of Object.entries(projectMcpOptIns)) {
+    const on = Boolean(def.onFlag) && argv.includes(def.onFlag);
+    const off = Boolean(def.offFlag) && argv.includes(def.offFlag);
+    if (on && off) throw new Error(`${def.onFlag} 与 ${def.offFlag} 不能同时使用`);
+    if (!on && !off) continue;
+    const stateKey = def.stateKey || name;
+    patchMachineState(rootDir, { [stateKey]: on });
+    mcpState[stateKey] = on;
+    toggledProjectMcp.push({ name, enabled: on });
+    log(`${def.label || name} 项目级 MCP：${on ? '已启用并持久化' : '已显式关闭'}（后续 sync 无需重复传参）`);
+  }
+  const injectedProjectMcp = {};
+  const disabledProjectMcp = [];
+  for (const [name, def] of Object.entries(projectMcpOptIns)) {
+    const stateKey = def.stateKey || name;
+    if (mcpState[stateKey] === true && def.server) injectedProjectMcp[name] = def.server;
+    if (toggledProjectMcp.some((t) => t.name === name && !t.enabled)) disabledProjectMcp.push(name);
+  }
   const mcpKeys = buildMcpKeys(cfg, mcpState, subscriptions, privateHooks);
   log(`MCP 档位：${mcpState.profile || '无'}（禁用：${mcpState.disabled.join('/') || '无'}）`);
 
@@ -860,7 +944,10 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     const accountName = pickedAccount.accountName;
     const slotKey = pickedAccount.key;
 
-    const mcpResult = syncMcpConfigs(wt, mcpState, mcpKeys, cfg.mcp, profiles, fallbackProfile);
+    const mcpResult = syncMcpConfigs(wt, mcpState, mcpKeys, cfg.mcp, profiles, fallbackProfile, {
+      injectedServers: injectedProjectMcp,
+      disableServers: disabledProjectMcp,
+    });
     if (mcpResult.skipped) {
       mcpFailures.push(`${wt.path}: MCP 档位 [${mcpResult.profile}] 缺密钥 ${mcpResult.missing.join('/')}`);
     }
@@ -1016,6 +1103,14 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey, cfg);
     syncCodexProjectConfig(wt, mcpResult);
     syncPiProjectConfig(wt, rootDir, subscriptions, cfg);
+    const piEnable = [];
+    for (const [name, def] of Object.entries(projectMcpOptIns)) {
+      if (mcpState[def.stateKey || name] === true && def.piServer) piEnable.push({ name, server: def.piServer });
+    }
+    const piDisable = toggledProjectMcp
+      .filter((t) => !t.enabled && projectMcpOptIns[t.name]?.piServer)
+      .map((t) => t.name);
+    if (piEnable.length > 0 || piDisable.length > 0) syncPiProjectMcp(wt, { enable: piEnable, disable: piDisable });
   }
 
   console.log('');
