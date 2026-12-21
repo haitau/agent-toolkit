@@ -436,13 +436,27 @@ export function decorateSlotModels(env, limitsById = {}) {
 }
 
 /**
- * 装载可选本地私有扩展钩子（不随公开 toolkit 分发）：
- * 若同目录存在 agents-private.js 则动态导入，否则返回空对象。
+ * 装载可选私有扩展钩子（不随公开 toolkit 分发）：
+ * 1. 仓内同目录 agents-private.js 优先；
+ * 2. 用户级私人 hooks 次之（~/.config/agents/private-hooks.mjs，可用 AGENTS_USER_PRIVATE_HOOKS 覆盖），
+ *    让同一台机器上的多个私人仓共享同一份私人配置，而公开 toolkit 仍零私词。
  */
 export async function loadOptionalPrivateHooks(scriptsDir) {
+  const hooks = {};
   const extPath = path.join(scriptsDir, 'agents-private.js');
-  if (!fs.existsSync(extPath)) return {};
-  return import(pathToFileURL(extPath).href);
+  if (fs.existsSync(extPath)) {
+    Object.assign(hooks, await import(pathToFileURL(extPath).href));
+  }
+  const userPath =
+    process.env.AGENTS_USER_PRIVATE_HOOKS ||
+    path.join(os.homedir(), '.config', 'agents', 'private-hooks.mjs');
+  if (fs.existsSync(userPath)) {
+    const userHooks = await import(pathToFileURL(userPath).href);
+    for (const [key, value] of Object.entries(userHooks)) {
+      if (!(key in hooks)) hooks[key] = value;
+    }
+  }
+  return hooks;
 }
 
 /** realpath 归一的直接执行判定（兼容 symlink 与 Windows junction）。 */
