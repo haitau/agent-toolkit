@@ -26,7 +26,7 @@ const SNAPSHOT_GITIGNORE_LINE = '.agent-toolkit.defaults-snapshot.json';
 const BUILD_HASH_FILE = '.build-hash';
 
 const ENGINE_FILES = [
-  'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-sync.js',
+  'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-model.js', 'agents-sync.js',
   'worktree-init.js', 'worktree-sync.js', 'model-switch.js', 'mcp-manage.js',
   'skills-update.js', 'agents-gitignore.js', 'toolkit-update.js', 'package.json',
 ];
@@ -439,6 +439,7 @@ const MANAGED_GITIGNORED_CANDIDATES = [
   '.agents/mcp_config.json',
   '.claude/settings.local.json',
   '.machine-state.json',
+  '.model-preset.json',
   '.machine-state.json.lock',
   '.mcp-state.json',
   '.agent-toolkit.defaults-snapshot.json',

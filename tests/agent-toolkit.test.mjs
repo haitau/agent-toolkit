@@ -87,6 +87,7 @@ function copyEngineToProject(repo) {
     'agents-core.js',
     'agents-config.js',
     'agents-registry.js',
+    'agents-model.js',
     'agents-sync.js',
     'worktree-init.js',
     'worktree-sync.js',
@@ -119,6 +120,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
           '.claude/settings.local.json',
           '.machine-state.json',
           '.machine-state.json.lock',
+          '.model-preset.json',
           '.agent-toolkit.defaults-snapshot.json',
           'opencode.jsonc',
           '.codebuddy/models.json',
@@ -142,6 +144,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
           '.agents/mcp_config.json',
           '.claude/settings.local.json',
           '.machine-state.json.lock',
+          '.model-preset.json',
           '.claude/settings.sub1.json',
           '.claude/settings.sub1.secrets.json',
           '.agents/skills/agent-env-init/SKILL.md',
@@ -156,6 +159,7 @@ test('三档 git check-ignore 矩阵、渲染块快照与 install.mjs 默认块�
           '.agents/mcp_config.json',
           '.claude/settings.local.json',
           '.machine-state.json.lock',
+          '.model-preset.json',
           'opencode.jsonc',
           '.codebuddy/models.json',
           '.codex/config.toml',
@@ -439,7 +443,7 @@ test('toolkit-update 迁移提示（.mcp.json / .agents/mcp_config.json / agents
       fs.copyFileSync(path.join(TEMPLATES_DIR, f), path.join(remoteDir, 'templates', f));
     }
     for (const f of [
-      'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-sync.js',
+      'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-model.js', 'agents-sync.js',
       'worktree-init.js', 'worktree-sync.js', 'model-switch.js', 'mcp-manage.js',
       'skills-update.js', 'agents-gitignore.js',
     ]) {

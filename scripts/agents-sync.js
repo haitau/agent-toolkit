@@ -53,6 +53,13 @@ import {
   renderOpenCodeMcp,
   renderCodexMcpToml,
 } from './agents-registry.js';
+import {
+  MODEL_STATE_FILE,
+  buildEffectiveModelState,
+  normalizeModelPresets,
+  renderModelStateFile,
+  slotKeyFor,
+} from './agents-model.js';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -242,7 +249,8 @@ export function assertUntrackedOutput(wtPath, relPath) {
   }
 }
 
-export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { includeGlobal = true } = {}) {
+export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { includeGlobal = true, quiet = false } = {}) {
+  const logInfo = (msg) => { if (!quiet) log(msg); };
   const config = cfg || loadAgentsConfig(rootDir);
   const useGlobal = includeGlobal && config.projectModelPool !== true && isGlobalModelPoolActive();
   const poolMeta = useGlobal ? readGlobalPoolMeta() : {};
@@ -265,14 +273,14 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
     seenProviders.set(providerName, name);
     const access = providers[name] || {};
     if (!providers[name]) {
-      log(`  ℹ 订阅 [${name}] 未在 providers 登记，按默认接入形状自动纳入（需自定义 urlSuffix/npm/占位符时再登记）`);
+      logInfo(`  ℹ 订阅 [${name}] 未在 providers 登记，按默认接入形状自动纳入（需自定义 urlSuffix/npm/占位符时再登记）`);
     }
     const snapshot = useGlobal ? resolveSnapshot(rootDir, rootDir, name) : loadSnapshotWithSecrets(rootDir, name);
     const env = snapshot?.env;
     const token = env?.ANTHROPIC_AUTH_TOKEN;
     const baseURL = env?.ANTHROPIC_BASE_URL;
     if (!token || !baseURL) {
-      log(`  ⚠ 订阅 [${name}] 缺 token/baseURL，跳过`);
+      logInfo(`  ⚠ 订阅 [${name}] 缺 token/baseURL，跳过`);
       continue;
     }
 
@@ -314,7 +322,7 @@ export function loadSubscriptions(rootDir, cfg = null, extraLimits = {}, { inclu
     });
   }
   for (const m of unknownModels) {
-    log(`  ℹ 模型 [${m}] 未在 modelLimits 登记，默认按 1M 上下文规格注入（可于 agents.config.json#modelLimits 定制）`);
+    logInfo(`  ℹ 模型 [${m}] 未在 modelLimits 登记，默认按 1M 上下文规格注入（可于 agents.config.json#modelLimits 定制）`);
   }
   return subs;
 }
@@ -548,7 +556,7 @@ export function applySlotKeyPlaceholders(text, subs, slotKey) {
   return out;
 }
 
-function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile) {
+function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile, modelCtx = null) {
   const tplPath = path.join(rootDir, 'opencode.template.jsonc');
   const targetPath = path.join(wt.path, 'opencode.jsonc');
   const legacyJson = path.join(wt.path, 'opencode.json');
@@ -568,10 +576,18 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
   }
 
   const primary = subs.find((s) => s.name === cfg.defaultSubscription) || subs[0];
+  const presetMode = Boolean(modelCtx?.presetMode);
+  const presetOverride = presetMode ? modelCtx.agents?.opencode?.override : null;
+  const presetTarget = presetMode ? modelCtx.agents?.opencode?.target : null;
+  const useGlobalPool = isGlobalModelPoolActive() && cfg.projectModelPool !== true;
 
   let model = DEFAULT_OPENCODE_MODEL;
   const existingModel = extractExistingModel(targetPath);
-  if (cfg.opencodeModel) {
+  if (presetMode) {
+    // 全局池模式且无项目/slot override：不写 model，继承全局默认；
+    // 有 override 或项目自持模型池：写入解析后的 provider/model。
+    model = !useGlobalPool || presetOverride ? (presetTarget?.modelRef || DEFAULT_OPENCODE_MODEL) : '';
+  } else if (cfg.opencodeModel) {
     model = cfg.opencodeModel;
   } else if (existingModel) {
     const legacySubModel = primary ? `${primary.providerName}/${primary.slotsBase.sonnet}` : null;
@@ -580,10 +596,13 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     }
   }
 
-  const smallModel =
+  let smallModel =
     primary && primary.slotsBase && primary.slotsBase.haiku
       ? `${primary.providerName}/${primary.slotsBase.haiku}`
       : DEFAULT_OPENCODE_MODEL;
+  if (presetMode) {
+    smallModel = !useGlobalPool || presetOverride ? (presetTarget?.smallModelRef || smallModel) : '';
+  }
 
   // 若 MCP 同步因缺密钥跳过且既有 opencode.jsonc 存在：提取既有 MCP 段并继续刷新模型与其余字段，避免冻结
   let preservedMcp = undefined;
@@ -602,11 +621,10 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     }
   }
 
-  const useGlobalPool = isGlobalModelPoolActive() && cfg.projectModelPool !== true;
   let rendered = fs.readFileSync(tplPath, 'utf-8');
   const vars = {
     '{{SUBSCRIPTION_PROVIDERS}}': useGlobalPool ? '' : renderOpenCodeProviders(subs),
-    '{{OPENCODE_MODEL}}': useGlobalPool ? (cfg.opencodeModel || '') : model,
+    '{{OPENCODE_MODEL}}': useGlobalPool ? (presetMode ? (presetOverride ? model : '') : (cfg.opencodeModel || '')) : model,
     '{{OPENCODE_SMALL_MODEL_REF}}': useGlobalPool ? '' : smallModel,
     '{{MCP_OPENCODE_BLOCK}}': mcpResult.skipped
       ? ''
@@ -620,7 +638,10 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     if (useGlobalPool) {
       delete doc.providers;
       delete doc.agents;
-      if (cfg.opencodeModel) {
+      if (presetMode) {
+        if (presetOverride && presetTarget?.modelRef) doc.model = presetTarget.modelRef;
+        else delete doc.model;
+      } else if (cfg.opencodeModel) {
         doc.model = cfg.opencodeModel;
       } else {
         delete doc.model;
@@ -631,21 +652,25 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
       else delete doc.mcp;
     }
     const header = useGlobalPool
-      ? '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n'
+      ? (presetMode && presetOverride
+          ? '// 本文件由 agents:sync 生成（全局模型池模式：providers / agents 继承自 ~/.config/opencode/opencode.jsonc，model 为项目级预设覆盖）\n'
+          : '// 本文件由 agents:sync 生成（全局模型池模式：providers / model / agents 继承自 ~/.config/opencode/opencode.jsonc，项目仅维护 instructions / mcp / permissions）\n')
       : '// 本文件由 agents:sync 生成（因 MCP 缺密钥已保留既有 MCP 段，模型与其余配置已刷新）\n';
     assertUntrackedOutput(wt.path, 'opencode.jsonc');
     writeIfChangedAtomic(targetPath, `${header}${JSON.stringify(doc, null, 2)}\n`);
     if (preserveExistingMcp) {
       log(`  ✓ OpenCode 配置 opencode.jsonc 已刷新模型与其余字段（因 MCP 缺密钥，已保留既有 MCP 段）`);
+    } else if (presetMode && !presetOverride) {
+      log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（继承全局模型，项目仅维护 instructions/mcp/permissions）');
     } else {
-      log('  ✓ OpenCode 配置 opencode.jsonc 已就绪（全局模型池继承，仅维护项目级 instructions/mcp/permissions）');
+      log(`  ✓ OpenCode 配置 opencode.jsonc 已就绪（模型 [${doc.model || '继承全局'}]）`);
     }
     return;
   }
 
   assertUntrackedOutput(wt.path, 'opencode.jsonc');
   writeIfChangedAtomic(targetPath, rendered);
-  log(`  ✓ OpenCode 配置 opencode.jsonc 已就绪（模型 [${model}]，多账号池绑定 ${slotKey ? '槽位专属' : '默认'} Key）`);
+  log(`  ✓ OpenCode 配置 opencode.jsonc 已就绪（模型 [${model || '继承全局'}]，多账号池绑定 ${slotKey ? '槽位专属' : '默认'} Key）`);
 }
 
 // 读取护栏自愈（仅针对 gitignored settings.local.json）：清除 blockReadsOutsideWorkingDirectories
@@ -666,6 +691,15 @@ function stripReadFence(wtPath, file) {
   }
 }
 
+function extractCodexProjectModelOverrides(text) {
+  const keys = ['model', 'model_provider', 'model_reasoning_effort', 'model_context_window'];
+  const lines = (text || '').split('\n').filter((line) => {
+    const key = /^(model|model_provider|model_reasoning_effort|model_context_window)\s*=/.exec(line)?.[1];
+    return key && keys.includes(key);
+  });
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
 function syncCodexProjectConfig(wt, mcpResult) {
   const targetDir = path.join(wt.path, '.codex');
   if (!fs.existsSync(targetDir)) return;
@@ -675,15 +709,17 @@ function syncCodexProjectConfig(wt, mcpResult) {
   }
   const targetFile = path.join(targetDir, 'config.toml');
   assertUntrackedOutput(wt.path, '.codex/config.toml');
-  const header = `# Codex CLI 项目级配置（pnpm agents:sync 渲染，源：项目 MCP profiles）\n# 仅含 [mcp_servers.*] 段；provider/model/profile 等由 user-level 配置提供\n`;
+  const previous = fs.existsSync(targetFile) ? fs.readFileSync(targetFile, 'utf-8') : '';
+  const modelOverrides = extractCodexProjectModelOverrides(previous);
+  const header = `# Codex CLI 项目级配置（pnpm agents:sync 渲染，源：项目 MCP profiles）\n# [mcp_servers.*] 由 sync 托管；顶层 model/project override 保留并优先于用户全局 fallback\n`;
   const mcpBlock = renderCodexMcpToml(mcpResult.allServers);
-  const content = `${header}\n${mcpBlock}`;
+  const content = `${header}\n${modelOverrides}${modelOverrides ? '\n' : ''}${mcpBlock}`;
   if (writeIfChangedAtomic(targetFile, content)) {
     log(`  ✓ Codex 项目级 .codex/config.toml 已渲染（${Object.keys(mcpResult.allServers || {}).length} MCP servers）: ${targetFile}`);
   }
 }
 
-export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
+export function syncPiProjectConfig(wt, rootDir, subs, cfg, modelCtx = null) {
   const targetDir = path.join(wt.path, '.pi');
   if (!fs.existsSync(targetDir)) return;
   const targetFile = path.join(targetDir, 'settings.json');
@@ -698,6 +734,33 @@ export function syncPiProjectConfig(wt, rootDir, subs, cfg) {
     if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
       throw new Error(`Pi 项目级配置根节点必须为 JSON 对象 (${targetFile})`);
     }
+  }
+
+  if (modelCtx?.presetMode) {
+    const override = modelCtx.agents?.pi?.override;
+    const target = modelCtx.agents?.pi?.target;
+    const next = { ...existing };
+    if (override && target) {
+      next.defaultProvider = target.provider;
+      next.defaultModel = target.model;
+      const thinkingLevel = cfg.agentDefaults?.pi?.thinkingLevel;
+      if (thinkingLevel) next.defaultThinkingLevel = thinkingLevel;
+    } else {
+      delete next.defaultProvider;
+      delete next.defaultModel;
+      if (!fs.existsSync(targetFile)) return;
+    }
+    const content = `${JSON.stringify(next, null, 2)}\n`;
+    if (fs.existsSync(targetFile) && fs.readFileSync(targetFile, 'utf-8') === content) return;
+    assertUntrackedOutput(wt.path, '.pi/settings.json');
+    if (writeIfChangedAtomic(targetFile, content)) {
+      log(
+        override && target
+          ? `  ✓ Pi 项目级配置已按预设覆盖（${target.provider}/${target.model}）: ${targetFile}`
+          : `  ✓ Pi 项目级配置已清除模型覆盖（继承全局默认）: ${targetFile}`,
+      );
+    }
+    return;
   }
 
   const defaults = cfg.agentDefaults?.pi;
@@ -827,6 +890,36 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
   const allManagedMcpNames = new Set(Object.values(profiles).flatMap((reg) => Object.keys(reg || {})));
   const fallbackProfile = getFallbackProfile(cfg.mcp || {}, profiles);
   const mcpState = loadMcpState(rootDir, { defaultGlobalDisabled: privateHooks.DEFAULT_GLOBAL_DISABLED || [] });
+
+  let privatePresetSource = {};
+  try {
+    if (typeof privateHooks.loadModelPresets === 'function') {
+      privatePresetSource = privateHooks.loadModelPresets(rootDir) || {};
+    }
+  } catch {}
+  const globalPoolMeta = (() => {
+    try { return readGlobalPoolMeta(); } catch { return {}; }
+  })();
+  const modelPresets = normalizeModelPresets({
+    presets: {
+      ...(globalPoolMeta.modelPresets || {}),
+      ...(cfg.modelPresets || {}),
+      ...(privatePresetSource.presets || {}),
+    },
+    globalAgentDefaults: privatePresetSource.globalAgentDefaults || globalPoolMeta.globalAgentDefaults || {},
+  });
+  const presetMode = Boolean(
+    Object.keys(globalPoolMeta.modelPresets || {}).length ||
+    Object.keys(cfg.modelPresets || {}).length ||
+    cfg.modelPreset ||
+    Object.keys(cfg.modelAgentPresets || {}).length ||
+    mcpState.projectModelPreset ||
+    Object.keys(mcpState.projectAgentPresets || {}).length ||
+    Object.keys(mcpState.slotModelPresets || {}).length,
+  );
+  if (presetMode) {
+    log(`模型预设模式：global=${mcpState.globalModelPreset || globalPoolMeta.globalModelPreset || 'default'}，project=${mcpState.projectModelPreset || cfg.modelPreset || '继承全局'}，slot 覆盖=${Object.keys(mcpState.slotModelPresets || {}).length}`);
+  }
   const projectMcpOptIns = privateHooks.PROJECT_MCP_OPT_INS && typeof privateHooks.PROJECT_MCP_OPT_INS === 'object'
     ? privateHooks.PROJECT_MCP_OPT_INS
     : {};
@@ -938,6 +1031,33 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       continue;
     }
 
+    const modelSlotKey = slotKeyFor(rootDir, wt.path);
+    const effectiveModel = presetMode
+      ? buildEffectiveModelState({
+          presets: modelPresets,
+          subscriptions,
+          state: mcpState,
+          cfg,
+          slotKey: modelSlotKey,
+        })
+      : null;
+    const modelCtx = effectiveModel
+      ? { presetMode: true, slotKey: modelSlotKey, agents: effectiveModel.agents }
+      : null;
+    if (effectiveModel) {
+      const stateDoc = renderModelStateFile({
+        rootDir,
+        worktreePath: wt.path,
+        state: mcpState,
+        cfg,
+        effective: effectiveModel,
+      });
+      assertUntrackedOutput(wt.path, MODEL_STATE_FILE);
+      if (writeIfChangedAtomic(path.join(wt.path, MODEL_STATE_FILE), `${JSON.stringify(stateDoc, null, 2)}\n`)) {
+        log(`  ✓ 模型预设状态已渲染（${Object.entries(stateDoc.agents).map(([a, v]) => `${a}=${v.preset}`).join(' / ')}）: ${MODEL_STATE_FILE}`);
+      }
+    }
+
     const pickedAccount = hasPool
       ? pickRendezvousAccount(slotSeed(host, wt.path, rotationSalt), keyPoolMap)
       : { accountName: '', key: '' };
@@ -968,77 +1088,144 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       }
     }
     let localChanged = false;
-    if (!localCfg) {
-      const defaultSub = snapshotByName[cfg.defaultSubscription];
-      if (defaultSub) {
-        localCfg = buildLocalFromSnapshot(defaultSub);
-        localChanged = true;
-        log(`  ✓ settings.local.json 缺失，已从默认订阅 [${cfg.defaultSubscription}] 快照自愈生成`);
+    if (modelCtx) {
+      if (!localCfg) localCfg = {};
+      const claude = modelCtx.agents?.claude;
+      const override = claude?.override;
+      const target = claude?.target;
+      if (override && target && !target.missing) {
+        const sub = snapshotByName[target.subscription] || subscriptions.find((s) => s.name === target.subscription);
+        if (!sub) {
+          log(`  ⚠ Claude 项目预设 [${override.preset}] 缺少订阅快照: ${target.subscription}`);
+        } else {
+          const fresh = buildLocalFromSnapshot(sub);
+          if (target.slot && target.model) {
+            const envKey = `ANTHROPIC_DEFAULT_${target.slot.toUpperCase()}_MODEL`;
+            const currentBase = String(fresh.env?.[envKey] || '').replace(/\[1m\]$/i, '');
+            if (currentBase !== target.model) {
+              fresh.env[envKey] = String(fresh.env?.[envKey] || '').endsWith('[1m]')
+                ? `${target.model}[1m]`
+                : target.model;
+            }
+          }
+          const preservedEnv = Object.fromEntries(
+            Object.entries(localCfg.env || {}).filter(([k]) => !k.startsWith('ANTHROPIC_')),
+          );
+          const nextEnv = { ...preservedEnv, ...fresh.env };
+          if (JSON.stringify(localCfg.env || {}) !== JSON.stringify(nextEnv)) {
+            localCfg.env = nextEnv;
+            localChanged = true;
+          }
+          for (const key of ['model', 'effortLevel', 'hasCompletedOnboarding']) {
+            if (key in fresh && localCfg[key] !== fresh[key]) {
+              localCfg[key] = fresh[key];
+              localChanged = true;
+            }
+          }
+          const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
+          if (slotKey && slotMarkers.some((m) => String(sub.baseURL || '').includes(m))) {
+            if (localCfg.env?.ANTHROPIC_AUTH_TOKEN !== slotKey) {
+              localCfg.env = localCfg.env || {};
+              localCfg.env.ANTHROPIC_AUTH_TOKEN = slotKey;
+              localChanged = true;
+              log(`  ✓ settings.local.json 已绑定槽位专属订阅 Key（${accountName}）`);
+            }
+          }
+          log(`  ✓ settings.local.json 已按项目预设 [${override.preset}] 覆盖（${target.subscription}/${target.model}）`);
+        }
+      } else {
+        if (localCfg.env && typeof localCfg.env === 'object') {
+          const nextEnv = Object.fromEntries(
+            Object.entries(localCfg.env).filter(([k]) => !k.startsWith('ANTHROPIC_')),
+          );
+          if (Object.keys(nextEnv).length !== Object.keys(localCfg.env).length) {
+            if (Object.keys(nextEnv).length > 0) localCfg.env = nextEnv;
+            else delete localCfg.env;
+            localChanged = true;
+          }
+        }
+        for (const key of ['model', 'effortLevel']) {
+          if (key in localCfg) {
+            delete localCfg[key];
+            localChanged = true;
+          }
+        }
+        if (localChanged) log('  ✓ settings.local.json 已清除项目模型覆盖（继承全局默认）');
       }
     } else {
-      const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
-      // 前缀重叠订阅按归一化 baseURL 具体度（长度降序）筛选；同 URL 多候选时按槽位模型（剥 [1m] 后）做二级消歧，
-      // 无法唯一消歧时显式跳过，绝不盲目覆写。
-      let matched = null;
-      let ambiguousMatch = false;
-      if (currentUrl) {
-        const prefixHits = subscriptions
-          .map((s) => ({ sub: s, normBase: s.baseURL.replace(/\/$/, '') }))
-          .filter(({ normBase }) => currentUrl.startsWith(normBase))
-          .sort((a, b) => b.normBase.length - a.normBase.length);
-        if (prefixHits.length > 0) {
-          const topLen = prefixHits[0].normBase.length;
-          const candidates = prefixHits.filter((h) => h.normBase.length === topLen).map((h) => h.sub);
-          if (candidates.length === 1) {
-            matched = candidates[0];
-          } else {
-            const stripSuffix = (id) => (typeof id === 'string' ? id.replace(/\[[^\]]*\]\s*$/, '') : '');
-            const curSlots = {
-              haiku: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL),
-              sonnet: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_SONNET_MODEL),
-              opus: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_OPUS_MODEL),
-            };
-            const scored = candidates.map((s) => {
-              let score = 0;
-              for (const k of ['haiku', 'sonnet', 'opus']) {
-                if (curSlots[k] && s.slotsBase?.[k] && curSlots[k] === s.slotsBase[k]) score++;
-              }
-              return { sub: s, score };
-            });
-            const maxScore = Math.max(...scored.map((x) => x.score));
-            const topScored = maxScore > 0 ? scored.filter((x) => x.score === maxScore) : [];
-            if (topScored.length === 1) {
-              matched = topScored[0].sub;
+      if (!localCfg) {
+        const defaultSub = snapshotByName[cfg.defaultSubscription];
+        if (defaultSub) {
+          localCfg = buildLocalFromSnapshot(defaultSub);
+          localChanged = true;
+          log(`  ✓ settings.local.json 缺失，已从默认订阅 [${cfg.defaultSubscription}] 快照自愈生成`);
+        }
+      } else {
+        const currentUrl = localCfg.env?.ANTHROPIC_BASE_URL || '';
+        // 前缀重叠订阅按归一化 baseURL 具体度（长度降序）筛选；同 URL 多候选时按槽位模型（剥 [1m] 后）做二级消歧，
+        // 无法唯一消歧时显式跳过，绝不盲目覆写。
+        let matched = null;
+        let ambiguousMatch = false;
+        if (currentUrl) {
+          const prefixHits = subscriptions
+            .map((s) => ({ sub: s, normBase: s.baseURL.replace(/\/$/, '') }))
+            .filter(({ normBase }) => currentUrl.startsWith(normBase))
+            .sort((a, b) => b.normBase.length - a.normBase.length);
+          if (prefixHits.length > 0) {
+            const topLen = prefixHits[0].normBase.length;
+            const candidates = prefixHits.filter((h) => h.normBase.length === topLen).map((h) => h.sub);
+            if (candidates.length === 1) {
+              matched = candidates[0];
             } else {
-              ambiguousMatch = true;
-              log(`  ⚠ settings.local.json 存在多个同 baseURL 候选订阅 (${candidates.map((c) => c.name).join(', ')}) 且槽位模型无法唯一消歧，跳过 env 刷新`);
+              const stripSuffix = (id) => (typeof id === 'string' ? id.replace(/\[[^\]]*\]\s*$/, '') : '');
+              const curSlots = {
+                haiku: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL),
+                sonnet: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_SONNET_MODEL),
+                opus: stripSuffix(localCfg.env?.ANTHROPIC_DEFAULT_OPUS_MODEL),
+              };
+              const scored = candidates.map((s) => {
+                let score = 0;
+                for (const k of ['haiku', 'sonnet', 'opus']) {
+                  if (curSlots[k] && s.slotsBase?.[k] && curSlots[k] === s.slotsBase[k]) score++;
+                }
+                return { sub: s, score };
+              });
+              const maxScore = Math.max(...scored.map((x) => x.score));
+              const topScored = maxScore > 0 ? scored.filter((x) => x.score === maxScore) : [];
+              if (topScored.length === 1) {
+                matched = topScored[0].sub;
+              } else {
+                ambiguousMatch = true;
+                log(`  ⚠ settings.local.json 存在多个同 baseURL 候选订阅 (${candidates.map((c) => c.name).join(', ')}) 且槽位模型无法唯一消歧，跳过 env 刷新`);
+              }
+            }
+          }
+        }
+        const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
+        const isPooledEndpoint =
+          (matched && slotMarkers.some((m) => matched.baseURL.includes(m))) ||
+          (!matched && slotMarkers.some((m) => currentUrl.includes(m)));
+        if (isPooledEndpoint) {
+          if (slotKey && localCfg.env?.ANTHROPIC_AUTH_TOKEN !== slotKey) {
+            localCfg.env = localCfg.env || {};
+            localCfg.env.ANTHROPIC_AUTH_TOKEN = slotKey;
+            localChanged = true;
+            log(`  ✓ settings.local.json 已校准为槽位专属订阅 Key（绑定账号 ${accountName}）`);
+          }
+        } else if (!ambiguousMatch && (matched || currentUrl === '')) {
+          const sub = matched || snapshotByName[cfg.defaultSubscription];
+          if (sub) {
+            const freshEnv = buildLocalFromSnapshot(sub).env;
+            const mergedEnv = { ...(localCfg.env || {}), ...freshEnv };
+            if (JSON.stringify(localCfg.env) !== JSON.stringify(mergedEnv)) {
+              localCfg.env = mergedEnv;
+              localChanged = true;
+              log(`  ✓ settings.local.json env 块已刷新对齐 ${sub.name} 快照（自定义 env 与 permissions 已保留）`);
             }
           }
         }
       }
-      const slotMarkers = cfg.mcp?.slotUrlMarkers || [];
-      const isPooledEndpoint =
-        (matched && slotMarkers.some((m) => matched.baseURL.includes(m))) ||
-        (!matched && slotMarkers.some((m) => currentUrl.includes(m)));
-      if (isPooledEndpoint) {
-        if (slotKey && localCfg.env?.ANTHROPIC_AUTH_TOKEN !== slotKey) {
-          localCfg.env = localCfg.env || {};
-          localCfg.env.ANTHROPIC_AUTH_TOKEN = slotKey;
-          localChanged = true;
-          log(`  ✓ settings.local.json 已校准为槽位专属订阅 Key（绑定账号 ${accountName}）`);
-        }
-      } else if (!ambiguousMatch && (matched || currentUrl === '')) {
-        const sub = matched || snapshotByName[cfg.defaultSubscription];
-        if (sub) {
-          const freshEnv = buildLocalFromSnapshot(sub).env;
-          const mergedEnv = { ...(localCfg.env || {}), ...freshEnv };
-          if (JSON.stringify(localCfg.env) !== JSON.stringify(mergedEnv)) {
-            localCfg.env = mergedEnv;
-            localChanged = true;
-            log(`  ✓ settings.local.json env 块已刷新对齐 ${sub.name} 快照（自定义 env 与 permissions 已保留）`);
-          }
-        }
-      }
+
     }
 
     if (localCfg && finalDisabled !== null) {
@@ -1057,52 +1244,78 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       writeFileAtomic(localSettings, `${JSON.stringify(localCfg, null, 2)}\n`);
     }
 
-    // CodeBuddy MCP 启停清单（.codebuddy/settings.local.json，存在即接管）
+    // CodeBuddy MCP 启停清单 + 项目级模型覆盖（.codebuddy/settings.local.json，存在即接管）
     if (fs.existsSync(path.join(wt.path, '.codebuddy'))) {
+      const cbLocalSettings = path.join(wt.path, '.codebuddy', 'settings.local.json');
+      let cbLocal = { enabledMcpjsonServers: [], disabledMcpjsonServers: [] };
+      if (fs.existsSync(cbLocalSettings)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(fs.readFileSync(cbLocalSettings, 'utf-8'));
+        } catch (e) {
+          throw new Error(`CodeBuddy settings.local.json 解析失败 (${cbLocalSettings}): ${e.message}`);
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error(`CodeBuddy settings.local.json 根节点必须为 JSON 对象 (${cbLocalSettings})`);
+        }
+        cbLocal = {
+          ...parsed,
+          enabledMcpjsonServers: Array.isArray(parsed.enabledMcpjsonServers) ? parsed.enabledMcpjsonServers : [],
+          disabledMcpjsonServers: Array.isArray(parsed.disabledMcpjsonServers) ? parsed.disabledMcpjsonServers : [],
+        };
+      }
+      const before = JSON.stringify(cbLocal);
+      let mcpChanged = false;
       if (mcpResult.skipped) {
         log(`  ⚠ CodeBuddy settings.local.json 保留既有 MCP 启停清单（因 MCP 缺密钥跳过覆写）`);
       } else {
-        const cbLocalSettings = path.join(wt.path, '.codebuddy', 'settings.local.json');
         const allServerNames = Object.keys(mcpResult.allServers || {});
-        let cbLocal = { enabledMcpjsonServers: [], disabledMcpjsonServers: [] };
-        if (fs.existsSync(cbLocalSettings)) {
-          let parsed;
-          try {
-            parsed = JSON.parse(fs.readFileSync(cbLocalSettings, 'utf-8'));
-          } catch (e) {
-            throw new Error(`CodeBuddy settings.local.json 解析失败 (${cbLocalSettings}): ${e.message}`);
-          }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error(`CodeBuddy settings.local.json 根节点必须为 JSON 对象 (${cbLocalSettings})`);
-          }
-          cbLocal = {
-            ...parsed,
-            enabledMcpjsonServers: Array.isArray(parsed.enabledMcpjsonServers) ? parsed.enabledMcpjsonServers : [],
-            disabledMcpjsonServers: Array.isArray(parsed.disabledMcpjsonServers) ? parsed.disabledMcpjsonServers : [],
-          };
-        }
         const newEnabled = Array.from(new Set(allServerNames));
         const customCbDisabled = cbLocal.disabledMcpjsonServers.filter((n) => !allManagedMcpNames.has(n));
         const newDisabled = Array.from(new Set([...customCbDisabled, ...(finalDisabled || [])]));
-        if (
+        mcpChanged =
           JSON.stringify(cbLocal.enabledMcpjsonServers) !== JSON.stringify(newEnabled) ||
-          JSON.stringify(cbLocal.disabledMcpjsonServers) !== JSON.stringify(newDisabled)
-        ) {
-          assertUntrackedOutput(wt.path, '.codebuddy/settings.local.json');
-          cbLocal.enabledMcpjsonServers = newEnabled;
-          cbLocal.disabledMcpjsonServers = newDisabled;
-          writeFileAtomic(cbLocalSettings, `${JSON.stringify(cbLocal, null, 2)}\n`);
-          log(`  ✓ CodeBuddy MCP 启停清单已校准（enabled: ${newEnabled.join('/') || '无'}；disabled: ${newDisabled.join('/') || '无'}）`);
+          JSON.stringify(cbLocal.disabledMcpjsonServers) !== JSON.stringify(newDisabled);
+        cbLocal.enabledMcpjsonServers = newEnabled;
+        cbLocal.disabledMcpjsonServers = newDisabled;
+      }
+      let modelChanged = false;
+      let nextModel = null;
+      if (modelCtx) {
+        const cb = modelCtx.agents?.codebuddy;
+        const override = cb?.override;
+        const target = cb?.target;
+        nextModel = override && target && !target.missing ? target.nativeModel : null;
+        if (nextModel) {
+          if (cbLocal.model !== nextModel) {
+            cbLocal.model = nextModel;
+            modelChanged = true;
+          }
+        } else if ('model' in cbLocal) {
+          delete cbLocal.model;
+          modelChanged = true;
+        }
+      }
+      if (JSON.stringify(cbLocal) !== before) {
+        assertUntrackedOutput(wt.path, '.codebuddy/settings.local.json');
+        writeFileAtomic(cbLocalSettings, `${JSON.stringify(cbLocal, null, 2)}\n`);
+        if (mcpChanged) {
+          log(`  ✓ CodeBuddy MCP 启停清单已校准（enabled: ${cbLocal.enabledMcpjsonServers.join('/') || '无'}；disabled: ${cbLocal.disabledMcpjsonServers.join('/') || '无'}）`);
+        }
+        if (modelChanged) {
+          log(nextModel
+            ? `  ✓ CodeBuddy 项目模型已按预设覆盖（${nextModel}）`
+            : '  ✓ CodeBuddy 项目模型覆盖已清除（继承全局默认）');
         }
       }
     }
 
     stripReadFence(wt.path, localSettings);
 
-    syncOpenCodeConfig(wt, rootDir, subscriptions, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile);
+    syncOpenCodeConfig(wt, rootDir, subscriptions, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile, modelCtx);
     syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey, cfg);
     syncCodexProjectConfig(wt, mcpResult);
-    syncPiProjectConfig(wt, rootDir, subscriptions, cfg);
+    syncPiProjectConfig(wt, rootDir, subscriptions, cfg, modelCtx);
     const piEnable = [];
     for (const [name, def] of Object.entries(projectMcpOptIns)) {
       if (mcpState[def.stateKey || name] === true && def.piServer) piEnable.push({ name, server: def.piServer });

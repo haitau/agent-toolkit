@@ -53,7 +53,7 @@ function stageToolkitBundle(bundleDir) {
   fs.copyFileSync(INSTALL_SCRIPT, path.join(bundleDir, 'install.mjs'));
   fs.copyFileSync(path.join(TOOLKIT_ROOT, 'SKILL.md'), path.join(bundleDir, 'SKILL.md'));
   for (const f of [
-    'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-sync.js',
+    'agents-core.js', 'agents-config.js', 'agents-registry.js', 'agents-model.js', 'agents-sync.js',
     'worktree-init.js', 'worktree-sync.js', 'model-switch.js', 'mcp-manage.js',
     'skills-update.js', 'agents-gitignore.js',
   ]) {

@@ -68,7 +68,8 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 - `agents-core.js`：共享原语（主仓定位、Worktree 枚举、状态增量 Store、原子写、HRW 账号分流与轮换）；
 - `agents-config.js`：配置解析与中性默认值装载；
 - `agents-registry.js`：项目级 Agent 适配器与全系 MCP 协议转换；
-- `agents-sync.js`：项目级配置渲染、自定义 MCP 聚合与同构广播（仅改写 gitignored 运行时文件，不碰 tracked 文件）；
+- `agents-model.js`：模型预设与 `session > slot > project > global` 作用域解析（中性内核，不含私有订阅名）；
+- `agents-sync.js`：项目级配置渲染、自定义 MCP 聚合与同构广播（仅改写 gitignored 运行时文件，不碰 tracked 文件）；支持 `modelPreset`/`modelPresets` 项目覆盖，无覆盖时清除托管模型键继承全局；
 - `worktree-init.js`：多槽位 Worktree 初始化与环境装配（按 lockfile 自动识别 pnpm/yarn/bun/npm）；
 - `worktree-sync.js`：并发工作区合并、基线反推与冲突无损叠加；
 - `model-switch.js`：Claude Code 端点与模型快照切换（支持 `--all` 广播与 `--rotate` 持久化轮换）；

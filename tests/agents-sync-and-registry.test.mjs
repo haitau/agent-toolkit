@@ -255,3 +255,94 @@ test('P3-3: renderCodeBuddyModels 根据 supportsVision 元数据正确设置 su
   assert.equal(byId['vision-from-catalog'].supportsImages, true);
   assert.equal(byId['text-only'].supportsImages, false);
 });
+
+// 模型预设解析：generic 内核只依赖订阅快照与 preset，不携带任何私有订阅名。
+test('agents-model: normalize presets + resolve all five agents + scope precedence', async () => {
+  const model = await import(path.join(SCRIPTS_DIR, 'agents-model.js'));
+  const snapshots = {
+    sub1: {
+      env: {
+        ANTHROPIC_AUTH_TOKEN: 't1',
+        ANTHROPIC_BASE_URL: 'https://sub1.example/v1',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 's1-h',
+        ANTHROPIC_DEFAULT_SONNET_MODEL: 's1-s[1m]',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 's1-o[1m]',
+      },
+      model: 'sonnet',
+      effortLevel: 'high',
+    },
+    sub2: {
+      env: {
+        ANTHROPIC_AUTH_TOKEN: 't2',
+        ANTHROPIC_BASE_URL: 'https://sub2.example/v1',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 's2-h',
+        ANTHROPIC_DEFAULT_SONNET_MODEL: 's2-s',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 's2-o',
+      },
+    },
+  };
+  const subs = model.subscriptionsFromSnapshots(snapshots);
+  const presets = model.normalizeModelPresets({
+    globalAgentDefaults: {
+      claude: { subscription: 'sub2' },
+      codex: { provider: 'sub2', model: 's2-s' },
+      opencode: { provider: 'sub2', model: 's2-s' },
+      pi: { provider: 'sub2', model: 's2-s' },
+      codebuddy: { provider: 'sub2', model: 'custom-local:s2-s' },
+    },
+    presets: {
+      primary: {
+        claude: { subscription: 'sub1', model: 's1-s' },
+        codex: { subscription: 'sub1', model: 's1-s' },
+        opencode: { subscription: 'sub1', model: 's1-s' },
+        pi: { subscription: 'sub1', model: 's1-s' },
+        codebuddy: { subscription: 'sub1', model: 's1-s' },
+      },
+    },
+  });
+  assert.ok(presets.default, 'default preset 必须从 globalAgentDefaults 派生');
+  assert.equal(presets.primary.codex.model, 's1-s');
+
+  const targets = Object.fromEntries(
+    model.MODEL_AGENTS.map((agent) => [
+      agent,
+      model.resolveAgentTarget({
+        agent,
+        target: model.getPresetForAgent(presets, 'primary', agent),
+        subscriptions: subs,
+      }),
+    ]),
+  );
+  assert.equal(targets.claude.slot, 'sonnet');
+  assert.equal(targets.claude.model, 's1-s');
+  assert.equal(targets.codex.profile, 'sub1');
+  assert.equal(targets.codex.model, 's1-s');
+  assert.equal(targets.opencode.modelRef, 'sub1/s1-s');
+  assert.equal(targets.opencode.smallModelRef, 'sub1/s1-h');
+  assert.equal(targets.pi.provider, 'sub1');
+  assert.equal(targets.codebuddy.nativeModel, 'custom-local:s1-s');
+
+  const state = {
+    globalModelPreset: 'default',
+    projectModelPreset: 'primary',
+    slotModelPresets: { wt1: 'default' },
+    projectAgentPresets: { codex: 'default' },
+  };
+  const cfg = { modelPreset: 'default' };
+  assert.deepEqual(model.pickScopedPreset({ agent: 'codex', state, cfg, slotKey: '.' }), {
+    preset: 'default',
+    source: 'project',
+  });
+  assert.deepEqual(model.pickScopedPreset({ agent: 'codex', state, cfg, slotKey: 'wt1' }), {
+    preset: 'default',
+    source: 'slot',
+  });
+  assert.deepEqual(
+    model.pickScopedPreset({ agent: 'codex', state, cfg, slotKey: 'wt1', sessionPreset: 'primary' }),
+    { preset: 'primary', source: 'session' },
+  );
+  assert.deepEqual(model.resolveEffectivePreset({ agent: 'pi', state: { globalModelPreset: 'default' }, cfg: {}, slotKey: '.' }), {
+    preset: 'default',
+    source: 'global',
+  });
+});

@@ -27,7 +27,7 @@ iwr -useb https://raw.githubusercontent.com/haitau/agent-toolkit/main/install.ps
 ```text
 tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.config.json（含托管 mcp.profiles）+ *.sample
 个人（gitignored，永不提交）    ：.claude/settings.<name>.json（可单文件，或再拆 .secrets.json）
-运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / .agents/mcp_config.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json
+运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / .agents/mcp_config.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json / .model-preset.json
 ```
 
 同事接入三步：`git clone` → 照 `settings.sample.json` 在本地建 `.claude/settings.<name>.json` 填自己的 endpoint 与 token → `node scripts/agent/agents-sync.js`。不需要知道本仓库存在。
@@ -40,7 +40,7 @@ tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.conf
 
 | 命令（node 直跑 / pnpm 别名） | 什么时候跑 |
 | :-- | :-- |
-| `agents-sync.js` / `pnpm agents:sync` | **日常总刷新**：改了 `agents.config.json`、订阅快照、根 `.mcp.json` 后；新同事填完 token 后。重渲染各 Agent 运行时配置（Claude/OpenCode/CodeBuddy/Codex/Pi）、聚合项目 MCP 全量广播、补 rules/skills 软链，并向全部 worktree（动态发现，含 herdr 等工具托管）同构扩散。仅写 gitignored 运行时文件，不改 tracked 文件；无快照时安全降级为"仅补链模式"（退出码 0）；缺 MCP 密钥时保护既有 MCP 文件不写空集并显式报错 |
+| `agents-sync.js` / `pnpm agents:sync` | **日常总刷新**：改了 `agents.config.json`、订阅快照、根 `.mcp.json` 后；新同事填完 token 后。重渲染各 Agent 运行时配置（Claude/OpenCode/CodeBuddy/Codex/Pi）、聚合项目 MCP 全量广播、补 rules/skills 软链，并按项目/slot `modelPreset` 写模型覆盖（无覆盖时清除托管模型键继承全局），向全部 worktree 同构扩散。仅写 gitignored 运行时文件，不改 tracked 文件；无快照时安全降级为"仅补链模式"（退出码 0）；缺 MCP 密钥时保护既有 MCP 文件不写空集并显式报错 |
 | `model-switch.js <name>` / `pnpm model:switch <name>` | 切换当前槽位 Claude Code 端点（写 `.claude/settings.local.json`，本机 permissions 与 MCP 开关保留）；支持 `--all` 广播与 `--rotate` 持久化轮换多账号池 |
 | `mcp-manage.js <status\|switch\|enable\|disable>` / `pnpm mcp:*` | 查看/切换项目级 MCP 档位、启停单个托管 MCP server，并自动触发 `agents-sync.js` 重渲染 |
 | `worktree-init.js <槽位名> [--base <branch>]` / `pnpm worktree:init` | 派生并发工作区 `../<仓库名>-<槽位名>`，按 lockfile 自动识别 pnpm/yarn/bun/npm 装依赖并同步配置 |

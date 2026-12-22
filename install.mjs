@@ -25,6 +25,7 @@ const MANIFEST = [
   'scripts/agents-config.js',
   'scripts/agents-registry.js',
   'scripts/agents-sync.js',
+  'scripts/agents-model.js',
   'scripts/worktree-init.js',
   'scripts/worktree-sync.js',
   'scripts/model-switch.js',
@@ -51,6 +52,7 @@ const MANIFEST = [
 const GITIGNORE_BLOCK = `# >>> agent-toolkit runtime（public 档（公开开源）：密钥防线全开；技能/Claude 权限基线/hook 属作者个人环境不入库；换档重跑本命令，勿手改块内）
 .claude/settings.local.json
 .machine-state.json
+.model-preset.json
 .machine-state.json.lock
 .mcp-state.json
 .agent-toolkit.defaults-snapshot.json
