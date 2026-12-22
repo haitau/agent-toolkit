@@ -909,6 +909,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     globalAgentDefaults: privatePresetSource.globalAgentDefaults || globalPoolMeta.globalAgentDefaults || {},
   });
   const presetMode = Boolean(
+    Object.keys(privatePresetSource.presets || {}).length ||
     Object.keys(globalPoolMeta.modelPresets || {}).length ||
     Object.keys(cfg.modelPresets || {}).length ||
     cfg.modelPreset ||
