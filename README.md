@@ -27,7 +27,7 @@ iwr -useb https://raw.githubusercontent.com/haitau/agent-toolkit/main/install.ps
 ```text
 tracked（团队共享，改一处人人生效）：scripts/agent/ + agents.config.json（含托管 mcp.profiles）+ *.sample
 个人（gitignored，永不提交）    ：.claude/settings.<name>.json（可单文件，或再拆 .secrets.json）
-运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / .agents/mcp_config.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json / .model-preset.json
+运行时（gitignored，各自渲染）  ：settings.local.json / .mcp.json / .agents/mcp_config.json / opencode.jsonc / .codebuddy/models.json / .codex/config.toml / .pi/settings.json / .model-preset.json / .codex-home/
 ```
 
 同事接入三步：`git clone` → 照 `settings.sample.json` 在本地建 `.claude/settings.<name>.json` 填自己的 endpoint 与 token → `node scripts/agent/agents-sync.js`。不需要知道本仓库存在。

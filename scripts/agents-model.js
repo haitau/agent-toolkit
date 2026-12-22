@@ -14,6 +14,7 @@ import path from 'node:path';
 
 export const MODEL_AGENTS = ['claude', 'codex', 'opencode', 'pi', 'codebuddy'];
 export const MODEL_STATE_FILE = '.model-preset.json';
+export const CODEX_HOME_DIR = '.codex-home';
 
 export function normalizeProviderName(name) {
   return String(name || '').replaceAll('.', '-');
@@ -66,7 +67,7 @@ function normalizeEntry(entry) {
  * 归一化 modelPresets：保证 default 始终存在；未显式声明的 default agent 从
  * globalAgentDefaults 派生，避免“默认”和“预设”两份真相漂移。
  */
-export function normalizeModelPresets({ presets = {}, globalAgentDefaults = {} } = {}) {
+export function normalizeModelPresets({ presets = {}, globalAgentDefaults = {}, defaultPreset = 'default' } = {}) {
   const out = {};
   for (const [name, preset] of Object.entries(presets || {})) {
     if (!name || !preset || typeof preset !== 'object' || Array.isArray(preset)) continue;
@@ -79,6 +80,9 @@ export function normalizeModelPresets({ presets = {}, globalAgentDefaults = {} }
   }
   const derived = deriveDefaultPreset(globalAgentDefaults);
   out.default = { ...derived, ...(out.default || {}) };
+  if (defaultPreset && defaultPreset !== 'default' && !out[defaultPreset]) {
+    out[defaultPreset] = { ...out.default };
+  }
   return out;
 }
 
@@ -138,7 +142,7 @@ export function findSubscription(subscriptions, target) {
  * 把 preset 的 { subscription, model } 解析成某 Agent 的原生目标。
  * 只返回非敏感字段，绝不包含 token；token 仍由各自 adapter 从快照读取。
  */
-export function resolveAgentTarget({ agent, target, subscriptions = [] }) {
+export function resolveAgentTarget({ agent, target, subscriptions = [], modelLimits = null }) {
   if (!target) return null;
   const wanted = target.subscription || target.provider || target.profile || '';
   const sub = findSubscription(subscriptions, target);
@@ -167,6 +171,7 @@ export function resolveAgentTarget({ agent, target, subscriptions = [] }) {
   }
 
   const provider = sub.providerName;
+  const contextWindow = modelLimits?.[modelId]?.context ?? null;
   if (agent === 'claude') {
     const nativeSlot = slot || 'sonnet';
     return {
@@ -186,6 +191,7 @@ export function resolveAgentTarget({ agent, target, subscriptions = [] }) {
       profile: provider,
       model: modelId,
       modelRef: modelId,
+      contextWindow,
     };
   }
   if (agent === 'opencode') {
@@ -271,13 +277,14 @@ export function buildEffectiveModelState({
   cfg = {},
   slotKey = '.',
   sessionPreset = null,
+  modelLimits = null,
 } = {}) {
   const agents = {};
   for (const agent of MODEL_AGENTS) {
     const override = pickScopedPreset({ agent, state, cfg, slotKey, sessionPreset });
     const effective = override || resolveEffectivePreset({ agent, state, cfg, slotKey });
     const entry = getPresetForAgent(presets, effective.preset, agent);
-    const target = resolveAgentTarget({ agent, target: entry, subscriptions });
+    const target = resolveAgentTarget({ agent, target: entry, subscriptions, modelLimits });
     agents[agent] = {
       override: override ? { preset: override.preset, source: override.source } : null,
       effective: { preset: effective.preset, source: effective.source },
@@ -285,6 +292,27 @@ export function buildEffectiveModelState({
     };
   }
   return { version: 1, slotKey, agents };
+}
+
+/**
+ * 把全局 Codex config.toml 改写成项目级 CODEX_HOME/config.toml：
+ * 只替换首个 [table] 之前的顶层 model/model_provider/model_context_window/model_catalog_json，
+ * 保留 provider 定义、MCP、projects trust 与用户 TUI 设置。
+ */
+export function rewriteCodexTopLevelConfig(text, target, { catalogPath = '', contextWindow = null } = {}) {
+  const lines = String(text || '').split('\n');
+  const firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
+  const head = firstTable === -1 ? lines : lines.slice(0, firstTable);
+  const tail = firstTable === -1 ? [] : lines.slice(firstTable);
+  const kept = head.filter((line) => !/^\s*(model|model_provider|model_context_window|model_catalog_json)\s*=/.test(line));
+  while (kept.length && kept[kept.length - 1].trim() === '') kept.pop();
+  const out = [...kept];
+  if (target?.model) out.push(`model = ${JSON.stringify(target.model)}`);
+  if (target?.profile) out.push(`model_provider = ${JSON.stringify(target.profile)}`);
+  if (contextWindow) out.push(`model_context_window = ${contextWindow}`);
+  if (catalogPath) out.push(`model_catalog_json = ${JSON.stringify(catalogPath)}`);
+  if (tail.length) out.push('');
+  return `${out.join('\n')}\n${tail.join('\n')}`.replace(/\n{3,}/g, '\n\n');
 }
 
 /** 生成可落盘的 .model-preset.json 内容（脱敏，只保留 provider/model/preset/source）。 */
@@ -310,6 +338,7 @@ export function renderModelStateFile({ rootDir, worktreePath, state = {}, cfg = 
     version: 1,
     root: path.resolve(rootDir),
     worktree: path.resolve(worktreePath),
+    codexHome: path.join(path.resolve(worktreePath), CODEX_HOME_DIR),
     slot: effective.slotKey || '.',
     globalPreset: state.globalModelPreset || 'default',
     projectPreset: state.projectModelPreset || cfg.modelPreset || null,

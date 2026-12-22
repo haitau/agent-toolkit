@@ -346,3 +346,38 @@ test('agents-model: normalize presets + resolve all five agents + scope preceden
     source: 'global',
   });
 });
+
+test('agents-model: rewriteCodexTopLevelConfig 只改顶层模型/provider，保留 provider/MCP 表', async () => {
+  const model = await import(path.join(SCRIPTS_DIR, 'agents-model.js'));
+  const src = [
+    '# user comment',
+    'model = "old-model"',
+    'model_provider = "old"',
+    'model_context_window = 123',
+    'model_catalog_json = "/old/catalog.json"',
+    'model_reasoning_effort = "high"',
+    '',
+    '[model_providers.p2]',
+    'name = "P2"',
+    'base_url = "https://p2.example/v1"',
+    '',
+    '[mcp_servers.demo]',
+    'url = "https://mcp.example"',
+    '',
+  ].join('\n');
+  const out = model.rewriteCodexTopLevelConfig(
+    src,
+    { model: 'm2', profile: 'p2' },
+    { contextWindow: 1000000, catalogPath: '/home/u/.codex/catalogs/p2.json' },
+  );
+  assert.match(out, /^model = "m2"$/m);
+  assert.match(out, /^model_provider = "p2"$/m);
+  assert.match(out, /^model_context_window = 1000000$/m);
+  assert.match(out, /^model_catalog_json = "\/home\/u\/\.codex\/catalogs\/p2\.json"$/m);
+  assert.match(out, /^model_reasoning_effort = "high"$/m, '未托管的 reasoning effort 应保留');
+  assert.doesNotMatch(out, /^model = "old-model"$/m);
+  assert.doesNotMatch(out, /^model_context_window = 123$/m);
+  assert.match(out, /\[model_providers\.p2\][\s\S]*?base_url = "https:\/\/p2\.example\/v1"/);
+  assert.match(out, /\[mcp_servers\.demo\][\s\S]*?url = "https:\/\/mcp\.example"/);
+  assert.match(out, /^# user comment$/m);
+});

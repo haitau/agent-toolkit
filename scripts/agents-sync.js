@@ -54,10 +54,12 @@ import {
   renderCodexMcpToml,
 } from './agents-registry.js';
 import {
+  CODEX_HOME_DIR,
   MODEL_STATE_FILE,
   buildEffectiveModelState,
   normalizeModelPresets,
   renderModelStateFile,
+  rewriteCodexTopLevelConfig,
   slotKeyFor,
 } from './agents-model.js';
 
@@ -575,10 +577,13 @@ function syncOpenCodeConfig(wt, rootDir, subs, slotKey, mcpResult, mcpState, mcp
     }
   }
 
-  const primary = subs.find((s) => s.name === cfg.defaultSubscription) || subs[0];
   const presetMode = Boolean(modelCtx?.presetMode);
   const presetOverride = presetMode ? modelCtx.agents?.opencode?.override : null;
   const presetTarget = presetMode ? modelCtx.agents?.opencode?.target : null;
+  const presetSub = presetMode && presetTarget?.subscription
+    ? subs.find((s) => s.name === presetTarget.subscription) || null
+    : null;
+  const primary = presetMode ? presetSub : (subs.find((s) => s.name === cfg.defaultSubscription) || subs[0]);
   const useGlobalPool = isGlobalModelPoolActive() && cfg.projectModelPool !== true;
 
   let model = DEFAULT_OPENCODE_MODEL;
@@ -716,6 +721,31 @@ function syncCodexProjectConfig(wt, mcpResult) {
   const content = `${header}\n${modelOverrides}${modelOverrides ? '\n' : ''}${mcpBlock}`;
   if (writeIfChangedAtomic(targetFile, content)) {
     log(`  ✓ Codex 项目级 .codex/config.toml 已渲染（${Object.keys(mcpResult.allServers || {}).length} MCP servers）: ${targetFile}`);
+  }
+}
+
+function syncCodexProjectHome(wt, modelCtx) {
+  if (!modelCtx?.presetMode) return;
+  const target = modelCtx.agents?.codex?.target;
+  if (!target || target.missing || !target.profile || !target.model) return;
+  const globalConfig = path.join(os.homedir(), '.codex', 'config.toml');
+  if (!fs.existsSync(globalConfig)) return;
+  const base = fs.readFileSync(globalConfig, 'utf-8');
+  const catalog = path.join(os.homedir(), '.codex', 'catalogs', `${target.profile}.json`);
+  const catalogPath = fs.existsSync(catalog) ? catalog : '';
+  const content = rewriteCodexTopLevelConfig(base, target, {
+    catalogPath,
+    contextWindow: target.contextWindow || null,
+  });
+  const homeDir = path.join(wt.path, CODEX_HOME_DIR);
+  const targetFile = path.join(homeDir, 'config.toml');
+  assertUntrackedOutput(wt.path, path.join(CODEX_HOME_DIR, 'config.toml'));
+  fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  const prev = fs.existsSync(targetFile) ? fs.readFileSync(targetFile, 'utf-8') : '';
+  if (prev !== content) {
+    writeFileAtomic(targetFile, content);
+    try { fs.chmodSync(targetFile, 0o600); } catch {}
+    log(`  ✓ Codex 项目级 CODEX_HOME 已渲染（${target.profile}/${target.model}）: ${path.relative(wt.path, targetFile)}`);
   }
 }
 
@@ -907,6 +937,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       ...(privatePresetSource.presets || {}),
     },
     globalAgentDefaults: privatePresetSource.globalAgentDefaults || globalPoolMeta.globalAgentDefaults || {},
+    defaultPreset: privatePresetSource.defaultPreset || globalPoolMeta.defaultPreset || 'default',
   });
   const presetMode = Boolean(
     Object.keys(privatePresetSource.presets || {}).length ||
@@ -1040,6 +1071,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
           state: mcpState,
           cfg,
           slotKey: modelSlotKey,
+          modelLimits: globalPoolMeta.modelLimits || {},
         })
       : null;
     const modelCtx = effectiveModel
@@ -1316,6 +1348,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     syncOpenCodeConfig(wt, rootDir, subscriptions, slotKey, mcpResult, mcpState, mcpKeys, cfg, profiles, fallbackProfile, modelCtx);
     syncCodeBuddyModels(wt, rootDir, subscriptions, slotKey, cfg);
     syncCodexProjectConfig(wt, mcpResult);
+    syncCodexProjectHome(wt, modelCtx);
     syncPiProjectConfig(wt, rootDir, subscriptions, cfg, modelCtx);
     const piEnable = [];
     for (const [name, def] of Object.entries(projectMcpOptIns)) {

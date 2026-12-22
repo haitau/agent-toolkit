@@ -39,6 +39,7 @@ const COMMON = [
   '.codebuddy/models.json',
   '.codebuddy/settings.local.json',
   '.codex/',
+  '.codex-home/',
   '.pi/',
   '.claude/rules',
   '.claude/skills',

@@ -447,6 +447,7 @@ const MANAGED_GITIGNORED_CANDIDATES = [
   '.codebuddy/models.json',
   '.codebuddy/settings.local.json',
   '.codex',
+  '.codex-home',
   '.pi',
   '.claude/rules',
   '.claude/skills',
