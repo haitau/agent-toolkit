@@ -949,8 +949,12 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     Object.keys(mcpState.projectAgentPresets || {}).length ||
     Object.keys(mcpState.slotModelPresets || {}).length,
   );
+  const modelState = {
+    ...mcpState,
+    globalModelPreset: mcpState.globalModelPreset || globalPoolMeta.globalModelPreset || privatePresetSource.defaultPreset || 'default',
+  };
   if (presetMode) {
-    log(`模型预设模式：global=${mcpState.globalModelPreset || globalPoolMeta.globalModelPreset || 'default'}，project=${mcpState.projectModelPreset || cfg.modelPreset || '继承全局'}，slot 覆盖=${Object.keys(mcpState.slotModelPresets || {}).length}`);
+    log(`模型预设模式：global=${modelState.globalModelPreset}，project=${mcpState.projectModelPreset || cfg.modelPreset || '继承全局'}，slot 覆盖=${Object.keys(mcpState.slotModelPresets || {}).length}`);
   }
   const projectMcpOptIns = privateHooks.PROJECT_MCP_OPT_INS && typeof privateHooks.PROJECT_MCP_OPT_INS === 'object'
     ? privateHooks.PROJECT_MCP_OPT_INS
@@ -1068,7 +1072,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       ? buildEffectiveModelState({
           presets: modelPresets,
           subscriptions,
-          state: mcpState,
+          state: modelState,
           cfg,
           slotKey: modelSlotKey,
           modelLimits: globalPoolMeta.modelLimits || {},
@@ -1081,7 +1085,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
       const stateDoc = renderModelStateFile({
         rootDir,
         worktreePath: wt.path,
-        state: mcpState,
+        state: modelState,
         cfg,
         effective: effectiveModel,
       });
