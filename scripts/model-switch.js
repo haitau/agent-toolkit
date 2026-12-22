@@ -72,7 +72,9 @@ export async function runModelSwitch(argv = process.argv.slice(2), cwd = process
 
   if (isGlobal) {
     if (typeof privateHooks.switchGlobalEndpoint !== 'function') {
-      console.error('[ModelSwitch Error] --global 依赖用户全局同步扩展，当前仓库未安装该能力');
+      console.error('[ModelSwitch Error] --global 依赖控制面仓的用户全局同步扩展；当前仓库未安装该能力。');
+      console.error('  五家统一切全局：agent-model use <preset> --global');
+      console.error('  仅切 CC 全局快照：agent-model switch-global <snapshot>');
       process.exitCode = 1;
       return { ok: false };
     }

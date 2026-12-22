@@ -85,7 +85,7 @@ description: 初始化或升级多 Agent 项目环境：渲染各 Agent 运行�
 从 `templates/agents.config.<档位>.json` 复制到项目根目录，按项目实际调整：
 - `mcp.profiles`：项目级托管 MCP 服务定义（支持 http/stdio 两型与 `${var}` 插值）；
 - `mcp.keys`：将变量名映射到订阅快照名；
-- `agentDefaults`（可选）：声明项目级 Agent 默认模型（如 `pi: { provider, model }`），由 `agents:sync` 按托管键声明式写入，未声明键保留用户值；
+- `modelPreset` / `modelPresets`（可选）：声明项目级模型 preset 与 agent 映射；默认值不包含订阅/模型字段，项目无覆盖时继承全局，`agents:sync` 不会把旧模型键回填到 `agents.config.json`；
 - `updates`：`sourceUrl` 指向 toolkit 来源、`toolkitVersion` 记录当前版本；
 - `worktree`：槽位前缀映射与多工位冲突隔离配置；
 - `skills`（可选）：`registryPath` 指定外部技能上游注册表位置（默认 `scripts/skills-sources.json`）、`docsLedgerPath` 指定人读账本（留空即关闭账本回写，公开/团队档建议留空）。
